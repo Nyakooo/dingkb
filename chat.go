@@ -127,6 +127,30 @@ func messageText(kind int, raw string, rowExtensions ...string) string {
 	switch kind {
 	case 1:
 		return get(data, "text")
+	case 1200, 1201, 1202:
+		// 机器人消息可能将多个 Markdown 片段分别放在附件中。
+		var fragments []string
+		if list, ok := data["attachments"].([]any); ok {
+			for _, value := range list {
+				a, ok := value.(map[string]any)
+				if !ok {
+					continue
+				}
+				var fields map[string]any
+				switch v := a["extension"].(type) {
+				case map[string]any:
+					fields = v
+				case string:
+					_ = json.Unmarshal([]byte(v), &fields)
+				}
+				if text := get(fields, "markdown"); strings.TrimSpace(text) != "" {
+					fragments = append(fragments, plainTemplateText(text))
+				}
+			}
+		}
+		if len(fragments) > 0 {
+			return strings.Join(fragments, "\n\n")
+		}
 	case 2:
 		return "[图片]"
 	case 202:

@@ -16,3 +16,5 @@ assert.equal(target.children.at(-1).children[0].textContent,'<script>alert(1)</s
 const unsafe=new Node('div');renderMarkdown(unsafe,'[bad](javascript:alert(1))',()=>{});assert.ok(!unsafe.children[0].children.some(x=>x.tag==='a'));
 console.log('Markdown rendering checks passed');
 
+const table=new Node('div');renderMarkdown(table,'| 名称 | 数量 |\n| --- | --- |\n| Bug | **1** |',()=>{});assert.equal(table.children[0].className,'md-table-wrap');assert.equal(table.children[0].children[0].children[1].children[1].children[1].tag,'strong');
+const ordered=new Node('div');renderMarkdown(ordered,'1. 第一项\n2. 第二项',()=>{});assert.equal(ordered.children[0].tag,'ol');assert.equal(ordered.children[0].children.length,2);

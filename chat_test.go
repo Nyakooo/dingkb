@@ -143,3 +143,9 @@ func TestRealDatabase(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+func TestRobotMarkdownFragments(t *testing.T) {
+	raw := `{"attachments":[{"extension":"{\"markdown\":\"**告警**<br>第一行\"}"},{"extension":{"markdown":"第二段"}}]}`
+	if got := messageText(1200, raw); got != "**告警**\n第一行\n\n第二段" {
+		t.Fatalf("机器人消息解析错误: %q", got)
+	}
+}

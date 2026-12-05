@@ -30,10 +30,16 @@ function renderMarkdown(target, source, loadAsset, softBreak) {
     const line=lines[i];
     if (!line.trim()) { flush(); i++; continue; }
     if (/^\s*```/.test(line)) { flush(); const code=[]; i++; while(i<lines.length&&!/^\s*```/.test(lines[i]))code.push(lines[i++]); if(i<lines.length)i++; const pre=document.createElement('pre'), child=document.createElement('code');child.textContent=code.join('\n');pre.append(child);target.append(pre);continue; }
+    if (/^\s*\|/.test(line) && i+1<lines.length && /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(lines[i+1])) {
+      flush();const table=document.createElement('table');const cells=s=>s.trim().slice(1,-1).split(/(?<!\\)\|/).map(x=>x.trim().replace(/\\\|/g,'|'));
+      const row=(line,tag)=>{const tr=document.createElement('tr');for(const value of cells(line)){const cell=document.createElement(tag);inline(cell,value);tr.append(cell)}table.append(tr)};
+      row(line,'th');i+=2;while(i<lines.length&&/^\s*\|/.test(lines[i]))row(lines[i++],'td');const wrap=document.createElement('div');wrap.className='md-table-wrap';wrap.append(table);target.append(wrap);continue;
+    }
     if (/^\s*>/.test(line)) { flush();const quote=[];while(i<lines.length&&/^\s*>/.test(lines[i]))quote.push(lines[i++].replace(/^\s*>\s?/,''));const block=document.createElement('blockquote');renderMarkdown(block,quote.join('\n'),loadAsset,softBreak);target.append(block);continue; }
     if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) { flush();target.append(document.createElement('hr'));i++;continue; }
     const heading=line.match(/^\s{0,3}#{1,6}\s+(.+)$/);if(heading){flush();const h=document.createElement('div');h.className='md-heading';inline(h,heading[1]);target.append(h);i++;continue;}
     const bullet=line.match(/^\s*[-*+]\s+(.+)$/);if(bullet){flush();const ul=document.createElement('ul');while(i<lines.length){const m=lines[i].match(/^\s*[-*+]\s+(.+)$/);if(!m)break;const li=document.createElement('li');inline(li,m[1]);ul.append(li);i++}target.append(ul);continue;}
+    const numbered=line.match(/^\s*\d+\.\s+(.+)$/);if(numbered){flush();const ol=document.createElement('ol');while(i<lines.length){const m=lines[i].match(/^\s*\d+\.\s+(.+)$/);if(!m)break;const li=document.createElement('li');inline(li,m[1]);ol.append(li);i++}target.append(ol);continue;}
     paragraph.push(line);i++;
   }
   flush();

@@ -62,6 +62,14 @@ func openStore(root string) (*sql.DB, error) {
 		db.Close()
 		return nil, e
 	}
+	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS card_cache(card_id TEXT PRIMARY KEY, raw TEXT NOT NULL, modified INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0)`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "card_cache", "complete_raw", `complete_raw TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
 	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS asset_remote(asset_id TEXT PRIMARY KEY,url TEXT NOT NULL,last_attempt INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(asset_id) REFERENCES assets(id))`); e != nil {
 		db.Close()
 		return nil, e
@@ -245,13 +253,58 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 		}
 	}
 	if progress != nil {
-		progress("扫描本机资源缓存", 0, 0)
+		progress("读取已加载的钉钉卡片", 0, 0)
 	}
-	candidates := cacheCandidates(c.DataDir)
 	known, e := loadStoredMessageStates(db)
 	if e != nil {
 		return 0, e
 	}
+	cards, e := loadCachedCards(db)
+	if e != nil {
+		return 0, e
+	}
+	for id, card := range loadedCards(ctx, items) {
+		old, ok := cards[id]
+		if !ok || card.Modified > old.Modified || (card.Modified == old.Modified && card.Complete && !old.Complete) {
+			if !card.Complete && old.Complete {
+				card.PreviousComplete = old.Text
+			} else if !card.Complete {
+				card.PreviousComplete = old.PreviousComplete
+			}
+			cards[id] = card
+			if _, e = db.Exec(`INSERT INTO card_cache(card_id,raw,modified,complete,complete_raw) VALUES(?,?,?,?,CASE WHEN ? THEN ? ELSE '' END) ON CONFLICT(card_id) DO UPDATE SET raw=excluded.raw,modified=excluded.modified,complete=excluded.complete,complete_raw=CASE WHEN excluded.complete THEN excluded.raw ELSE card_cache.complete_raw END`, id, card.Raw, card.Modified, card.Complete, card.Complete, card.Raw); e != nil {
+				return 0, e
+			}
+		}
+	}
+	for i := range items {
+		if items[i].kind != 2950 {
+			continue
+		}
+		if card, ok := cards[cardInstanceID(items[i].raw)]; ok {
+			old := known[items[i].key]
+			if !card.Complete && card.PreviousComplete != "" {
+				items[i].text = card.PreviousComplete + "\n\n[最新卡片内容未完整解析，显示上次完整内容]"
+				continue
+			}
+			if !card.Complete && old.cardID == cardInstanceID(items[i].raw) && old.body != "" && old.body != "[钉钉工作通知]" && old.body != "[卡片消息]" && !strings.Contains(old.body, "[卡片内容未完整解析]") {
+				items[i].text = strings.TrimSuffix(old.body, "\n\n[最新卡片内容未完整解析，显示上次完整内容]") + "\n\n[最新卡片内容未完整解析，显示上次完整内容]"
+				continue
+			}
+			items[i].text = card.Text
+			if !card.Complete {
+				if items[i].text != "" {
+					items[i].text += "\n\n"
+				}
+				items[i].text += "[卡片内容未完整解析]"
+			}
+		}
+	}
+	if progress != nil {
+		progress("扫描本机资源缓存", 0, 0)
+	}
+	candidates := cacheCandidates(c.DataDir)
+	preserveLoadedCards(items, known)
 	items = pendingItems(items, known)
 	count := 0
 	if progress != nil {
@@ -391,10 +444,45 @@ type storedMessageState struct {
 	reactions string
 	notice    bool
 	sender    string
+	cardID    string
+}
+
+func loadCachedCards(db *sql.DB) (map[string]cardResult, error) {
+	rows, err := db.Query(`SELECT card_id,raw,complete_raw FROM card_cache`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]cardResult{}
+	for rows.Next() {
+		var id, raw, previous string
+		if err = rows.Scan(&id, &raw, &previous); err != nil {
+			return nil, err
+		}
+		findCardObjects([]byte(raw), map[string]bool{id: true}, out)
+		if card, ok := out[id]; ok && !card.Complete && previous != "" {
+			prior := map[string]cardResult{}
+			findCardObjects([]byte(previous), map[string]bool{id: true}, prior)
+			if prior[id].Complete {
+				card.PreviousComplete = prior[id].Text
+				out[id] = card
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func preserveLoadedCards(items []item, known map[string]storedMessageState) {
+	for i := range items {
+		old := known[items[i].key]
+		if (items[i].text == "[钉钉工作通知]" || items[i].text == "[卡片消息]") && old.cardID != "" && old.cardID == cardInstanceID(items[i].raw) && old.body != "" && old.body != "[钉钉工作通知]" && old.body != "[卡片消息]" {
+			items[i].text = old.body
+		}
+	}
 }
 
 func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) {
-	rows, e := db.Query(`SELECT key, body, reactions, notice, sender FROM messages`)
+	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, CASE WHEN m.content_type IN (2900,2950) THEN coalesce(s.raw_content,'') ELSE '' END FROM messages m LEFT JOIN message_source s ON s.message_key=m.key`)
 	if e != nil {
 		return nil, e
 	}
@@ -404,9 +492,11 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 		var k string
 		var st storedMessageState
 		var notice int
-		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender); e != nil {
+		var raw string
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &raw); e != nil {
 			return nil, e
 		}
+		st.cardID = cardInstanceID(raw)
 		st.notice = notice != 0
 		out[k] = st
 	}
