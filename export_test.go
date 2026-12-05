@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,7 +18,7 @@ func fixture(t *testing.T) *chatStore {
 	if e != nil {
 		t.Fatal(e)
 	}
-	queries := []string{`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`, `CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`, `CREATE TABLE im_image_info(cid TEXT,mid INTEGER,local_path TEXT,url TEXT)`, `CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,content TEXT,attachments TEXT,createdAt INTEGER,recallStatus INTEGER)`, `INSERT INTO tbconversation VALUES ('chat','项目组',2,3,100,0,1)`, `INSERT INTO tbuser_profile_v2 VALUES (7,'张三','')`, `INSERT INTO tbmsg_000 VALUES (1,101,'chat',7,1,'{"text":"消息一"}','',1733014800000,0)`}
+	queries := []string{`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`, `CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`, `CREATE TABLE im_image_info(cid TEXT,mid INTEGER,local_path TEXT,url TEXT)`, `CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,content TEXT,attachments TEXT,extension TEXT,createdAt INTEGER,recallStatus INTEGER)`, `INSERT INTO tbconversation VALUES ('chat','项目组',2,3,100,0,1)`, `INSERT INTO tbuser_profile_v2 VALUES (7,'张三','')`, `INSERT INTO tbmsg_000 VALUES (1,101,'chat',7,1,'{"text":"消息一"}','','{"interaction":"{\"sampleEmotions\":[{\"count\":1,\"emotionTypeV2\":1,\"name\":\"OK\",\"uids\":[7]}]}"}',1733014800000,0)`}
 	for _, q := range queries {
 		if _, e = db.Exec(q); e != nil {
 			t.Fatal(e)
@@ -31,6 +32,24 @@ func fixture(t *testing.T) *chatStore {
 	t.Cleanup(func() { s.db.Close() })
 	return s
 }
+func TestReadItemsReactions(t *testing.T) {
+	s := fixture(t)
+	items, e := readItemsForUser(s, "", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(items) != 1 || items[0].reactions == "" {
+		t.Fatalf("未读取表情回应: %+v", items)
+	}
+	var rs []storedReaction
+	if e = json.Unmarshal([]byte(items[0].reactions), &rs); e != nil {
+		t.Fatal(e)
+	}
+	if len(rs) != 1 || rs[0].Name != "OK" || rs[0].Count != 1 || len(rs[0].Users) != 1 || rs[0].Users[0] != "张三" {
+		t.Fatalf("表情回应不符: %s", items[0].reactions)
+	}
+}
+
 func TestSyncEncryptedSnapshot(t *testing.T) {
 	s := fixture(t)
 	var seq int
@@ -88,7 +107,7 @@ func TestSingleConversationUsesContactName(t *testing.T) {
 	if _, e := writable.Exec(`INSERT INTO tbconversation VALUES ('7:8','',1,2,100,0,1)`); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := writable.Exec(`INSERT INTO tbmsg_000 VALUES (2,102,'7:8',8,1,'{"text":"你好"}','',1733014800000,0)`); e != nil {
+	if _, e := writable.Exec(`INSERT INTO tbmsg_000 VALUES (2,102,'7:8',8,1,'{"text":"你好"}','','',1733014800000,0)`); e != nil {
 		t.Fatal(e)
 	}
 	items, e := readItemsForUser(s, "7", nil)

@@ -23,14 +23,21 @@ type storedAsset struct {
 	Available bool   `json:"available"`
 	Image     bool   `json:"image"`
 }
+type storedReaction struct {
+	Name  string   `json:"name"`
+	Count int      `json:"count"`
+	Type  int      `json:"type,omitempty"`
+	Users []string `json:"users,omitempty"`
+}
 type storedMessage struct {
-	Key          string        `json:"key"`
-	Conversation string        `json:"conversation_id"`
-	Sender       string        `json:"sender"`
-	SenderID     string        `json:"sender_id"`
-	Timestamp    int64         `json:"timestamp"`
-	Body         string        `json:"body"`
-	Assets       []storedAsset `json:"assets"`
+	Key          string           `json:"key"`
+	Conversation string           `json:"conversation_id"`
+	Sender       string           `json:"sender"`
+	SenderID     string           `json:"sender_id"`
+	Timestamp    int64            `json:"timestamp"`
+	Body         string           `json:"body"`
+	Reactions    []storedReaction `json:"reactions,omitempty"`
+	Assets       []storedAsset    `json:"assets"`
 }
 
 func openStore(root string) (*sql.DB, error) {
@@ -43,7 +50,7 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`} {
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`} {
 		if _, e = db.Exec(q); e != nil {
 			db.Close()
 			return nil, e
@@ -54,6 +61,10 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS asset_remote(asset_id TEXT PRIMARY KEY,url TEXT NOT NULL,last_attempt INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(asset_id) REFERENCES assets(id))`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "messages", "reactions", `reactions TEXT NOT NULL DEFAULT ''`); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -91,6 +102,32 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	return db, nil
+}
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, e := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, table))
+	if e != nil {
+		return e
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, kind string
+		var dflt any
+		if e = rows.Scan(&cid, &name, &kind, &notnull, &dflt, &pk); e != nil {
+			rows.Close()
+			return e
+		}
+		if name == column {
+			found = true
+		}
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil || found {
+		return e
+	}
+	_, e = db.Exec(fmt.Sprintf(`ALTER TABLE "%s" ADD COLUMN %s`, table, ddl))
+	return e
 }
 func addConversation(tx *sql.Tx, id, name, kind string, ts int64) error {
 	_, e := tx.Exec(`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE name END,kind=excluded.kind,latest=max(latest,excluded.latest)`, id, name, kind, ts)
@@ -204,15 +241,15 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			if body == "" {
 				body = fmt.Sprintf("[未识别消息类型 %d]", x.kind)
 			}
-			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type) VALUES(?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind)
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions) VALUES(?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions)
 			if err != nil {
 				e = err
 				break
 			}
 			n, _ := res.RowsAffected()
 			batchCount += int(n)
-			if n == 0 && x.senderID != "" {
-				if _, e = tx.Exec(`UPDATE messages SET sender_id=?,content_type=? WHERE key=? AND sender_id=''`, x.senderID, x.kind, x.key); e != nil {
+			if n == 0 {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.key); e != nil {
 					break
 				}
 			}

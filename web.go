@@ -92,15 +92,19 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(reactions,'') FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
 	for rows.Next() {
 		var m storedMessage
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body); e != nil {
+		var reactions string
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions); e != nil {
 			rows.Close()
 			return out, e
+		}
+		if reactions != "" {
+			_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 		}
 		m.Assets = []storedAsset{}
 		out.Messages = append(out.Messages, m)

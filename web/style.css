@@ -7,3 +7,7 @@
 .message .message-meta{color:var(--sender-ink,#476ec4)}
 .sender-color-0{--sender-bg:#e4edff;--sender-ink:#345eb0}.sender-color-1{--sender-bg:#e0f3ed;--sender-ink:#247b62}.sender-color-2{--sender-bg:#fff0e5;--sender-ink:#a65f28}.sender-color-3{--sender-bg:#f0e9fb;--sender-ink:#7754a6}.sender-color-4{--sender-bg:#fae7eb;--sender-ink:#a54561}.sender-color-5{--sender-bg:#e0f0f5;--sender-ink:#25708a}.sender-color-6{--sender-bg:#f6eedc;--sender-ink:#896817}.sender-color-7{--sender-bg:#e9eef2;--sender-ink:#506777}.sender-color-8{--sender-bg:#e9eafd;--sender-ink:#5355ab}.sender-color-9{--sender-bg:#e5f3de;--sender-ink:#4c792f}.sender-color-10{--sender-bg:#fbe8df;--sender-ink:#a45434}.sender-color-11{--sender-bg:#f5e5f2;--sender-ink:#99528c}.sender-color-12{--sender-bg:#e3f2f0;--sender-ink:#2c8178}.sender-color-13{--sender-bg:#f7e9e4;--sender-ink:#96554b}.sender-color-14{--sender-bg:#e5edf3;--sender-ink:#486f8c}.sender-color-15{--sender-bg:#f2eedc;--sender-ink:#7a6c2c}
 .asset-link{display:inline-block;margin:6px 0;border:0;background:#edf3ff;color:#315fd0;padding:8px 11px;border-radius:8px;font:inherit;cursor:pointer}.image-placeholder{display:block;color:#8b9bb1;margin-top:8px;font-size:12px}.bubble .asset{display:block}
+.reactions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.reaction{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:12px;background:#eef2f8;color:#4b5d76;font-size:12px;line-height:18px}
+.reaction-icon{font-size:14px}
+.reaction-count{color:#6b7c93}

@@ -7,6 +7,30 @@ import (
 	"testing"
 )
 
+func TestSQLMessagesIncludesReactions(t *testing.T) {
+	dir := t.TempDir()
+	db, e := openStore(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c','群','群聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,reactions) VALUES('m','c','甲',1,'你好','[{"name":"OK","count":1}]')`,
+	} {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	page, e := sqlMessages(db, "c", "", 10)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(page.Messages) != 1 || len(page.Messages[0].Reactions) != 1 || page.Messages[0].Reactions[0].Name != "OK" {
+		t.Fatalf("表情回应未返回: %+v", page.Messages)
+	}
+}
+
 func TestWebLocalAccessAndPagination(t *testing.T) {
 	dir := t.TempDir()
 	db, e := openStore(dir)

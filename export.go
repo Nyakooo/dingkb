@@ -14,6 +14,7 @@ import (
 type item struct {
 	key, cid, title, sender, text, raw, attachments string
 	senderID                                        string
+	extension, reactions                            string
 	kind                                            int
 	timestamp                                       int64
 	conversationType                                int
@@ -31,9 +32,9 @@ func readItemsProgress(s *chatStore, progress func(string, int, int)) ([]item, e
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	query := []string{}
 	for _, t := range s.tables {
-		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,content,attachments,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, t))
+		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,content,attachments,extension,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, t))
 	}
-	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),coalesce(nullif(u.realName,''),nullif(u.nick,''),'') FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
+	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),coalesce(nullif(u.realName,''),nullif(u.nick,''),'') FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
 	if e != nil {
 		return nil, e
 	}
@@ -43,7 +44,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		var x item
 		var pk any
 		var sender sql.NullInt64
-		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.raw, &x.attachments, &x.timestamp, &x.title, &x.conversationType, &x.sender); e != nil {
+		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.raw, &x.attachments, &x.extension, &x.timestamp, &x.title, &x.conversationType, &x.sender); e != nil {
 			return nil, e
 		}
 		if x.cid == "" || x.timestamp <= 0 {
@@ -72,27 +73,30 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		return nil, e
 	}
 	rows.Close()
-	if uid != "" {
-		profiles := map[string]string{}
-		profileRows, err := s.db.Query(`SELECT uid, coalesce(nullif(realName,''),nullif(nick,''),'') FROM tbuser_profile_v2`)
-		if err != nil {
-			return nil, err
-		}
-		for profileRows.Next() {
-			var id, name string
-			if err = profileRows.Scan(&id, &name); err != nil {
-				profileRows.Close()
-				return nil, err
-			}
-			if name != "" {
-				profiles[id] = name
-			}
-		}
-		if err = profileRows.Err(); err != nil {
+	profiles := map[string]string{}
+	profileRows, err := s.db.Query(`SELECT uid, coalesce(nullif(realName,''),nullif(nick,''),'') FROM tbuser_profile_v2`)
+	if err != nil {
+		return nil, err
+	}
+	for profileRows.Next() {
+		var id, name string
+		if err = profileRows.Scan(&id, &name); err != nil {
 			profileRows.Close()
 			return nil, err
 		}
+		if name != "" {
+			profiles[id] = name
+		}
+	}
+	if err = profileRows.Err(); err != nil {
 		profileRows.Close()
+		return nil, err
+	}
+	profileRows.Close()
+	for i := range out {
+		out[i].reactions = reactionJSON(out[i].extension, profiles)
+	}
+	if uid != "" {
 		for i := range out {
 			if out[i].conversationType != 1 {
 				continue
@@ -151,6 +155,74 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 type attachment struct {
 	name, path, remote string
 	image              bool
+}
+
+// reactionJSON 从钉钉消息 extension 中提取表情回应摘要。
+func reactionJSON(extension string, profiles map[string]string) string {
+	if extension == "" {
+		return ""
+	}
+	var outer map[string]any
+	if json.Unmarshal([]byte(extension), &outer) != nil {
+		return ""
+	}
+	body := ""
+	switch v := outer["interaction"].(type) {
+	case string:
+		body = v
+	case map[string]any:
+		b, e := json.Marshal(v)
+		if e != nil {
+			return ""
+		}
+		body = string(b)
+	}
+	if body == "" {
+		return ""
+	}
+	var meta struct {
+		SampleEmotions []struct {
+			Name  string `json:"name"`
+			Count int    `json:"count"`
+			Type  int    `json:"emotionTypeV2"`
+			Uids  []any  `json:"uids"`
+		} `json:"sampleEmotions"`
+	}
+	if json.Unmarshal([]byte(body), &meta) != nil {
+		return ""
+	}
+	out := make([]storedReaction, 0, len(meta.SampleEmotions))
+	for _, e := range meta.SampleEmotions {
+		if e.Name == "" || e.Count <= 0 {
+			continue
+		}
+		r := storedReaction{Name: e.Name, Count: e.Count, Type: e.Type}
+		for _, u := range e.Uids {
+			name := profiles[strings.TrimSpace(fmt.Sprint(u))]
+			if name == "" {
+				continue
+			}
+			dup := false
+			for _, got := range r.Users {
+				if got == name {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				r.Users = append(r.Users, name)
+			}
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	b, e := json.Marshal(out)
+	if e != nil {
+		return ""
+	}
+	return string(b)
 }
 
 var embeddedRemote = regexp.MustCompile(`!?\[([^\]]*)\]\((https://[^\s)]+)\)`)
