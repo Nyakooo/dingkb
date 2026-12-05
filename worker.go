@@ -1,0 +1,244 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+
+	"sync"
+	"syscall"
+	"time"
+)
+
+const address = "127.0.0.1:47639"
+
+type status struct {
+	Running     bool   `json:"running"`
+	Syncing     bool   `json:"syncing"`
+	LastSuccess string `json:"last_success"`
+	LastError   string `json:"last_error"`
+	Next        string `json:"next"`
+	Count       int    `json:"count"`
+}
+
+func callWorker(action string) error {
+	c, e := loadConfig()
+	if e != nil {
+		return e
+	}
+	req, e := http.NewRequest("POST", "http://"+address+"/"+action, nil)
+	if e != nil {
+		return e
+	}
+	req.Header.Set("Authorization", c.Token)
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, e := client.Do(req)
+	if e != nil {
+		return fmt.Errorf("后台进程未运行: %w", e)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("后台请求失败: %s", resp.Status)
+	}
+	return nil
+}
+func commandWorker(action string) error {
+	if e := callWorker(action); e != nil {
+		return e
+	}
+	if action == "stop" {
+		for i := 0; i < 300; i++ {
+			if callWorker("ping") != nil {
+				fmt.Println("后台进程已停止")
+				return nil
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return errors.New("后台仍在完成当前同步，请稍后使用 status 查看")
+	}
+	fmt.Println(map[string]string{"stop": "停止请求已发送", "sync": "同步请求已发送"}[action])
+	return nil
+}
+func printStatus() error {
+	c, e := loadConfig()
+	if e != nil {
+		return e
+	}
+	req, _ := http.NewRequest("GET", "http://"+address+"/status", nil)
+	req.Header.Set("Authorization", c.Token)
+	client := http.Client{Timeout: 2 * time.Second}
+	r, e := client.Do(req)
+	if e != nil {
+		fmt.Println("状态：未运行")
+		b, err := os.ReadFile(filepath.Join(configDir(), "status.json"))
+		if err == nil {
+			var previous status
+			if json.Unmarshal(b, &previous) == nil {
+				fmt.Printf("上次成功：%s\n最近新增：%d\n最近错误：%s\n", previous.LastSuccess, previous.Count, previous.LastError)
+			}
+		}
+		return nil
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return errors.New("无法验证后台进程")
+	}
+	var s status
+	if e = json.NewDecoder(r.Body).Decode(&s); e != nil {
+		return e
+	}
+	fmt.Printf("状态：运行中（同步中：%v）\n上次成功：%s\n下次同步：%s\n最近新增：%d\n最近错误：%s\n", s.Syncing, s.LastSuccess, s.Next, s.Count, s.LastError)
+	return nil
+}
+func startWorker() error {
+	c, e := loadConfig()
+	if e != nil {
+		return e
+	}
+	if c.Root == "" || c.DataDir == "" || c.UID == "" || c.Token == "" {
+		return errors.New("请先运行 dingkb，完成并保存设置")
+	}
+	if callWorker("ping") == nil {
+		return errors.New("后台进程已经运行")
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	cmd := exec.Command(exe, "_worker")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x00000200}
+	if e = cmd.Start(); e != nil {
+		return e
+	}
+	_ = cmd.Process.Release()
+	for i := 0; i < 40; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if callWorker("ping") == nil {
+			fmt.Println("后台进程已启动")
+			return nil
+		}
+	}
+	return errors.New("后台进程启动失败，请检查端口 47639 或日志")
+}
+func worker() error {
+	c, e := loadConfig()
+	if e != nil {
+		return e
+	}
+	if c.Token == "" || c.Minutes < 1 {
+		return errors.New("配置无效")
+	}
+	listener, e := net.Listen("tcp", address)
+	if e != nil {
+		return e
+	}
+	defer listener.Close()
+	var mu sync.Mutex
+	st := status{Running: true}
+	if b, err := os.ReadFile(filepath.Join(configDir(), "status.json")); err == nil {
+		_ = json.Unmarshal(b, &st)
+		st.Running = true
+		st.Syncing = false
+	}
+	done := make(chan struct{})
+	requests := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	auth := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get("Authorization") != c.Token {
+			http.Error(w, "forbidden", 403)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			w.WriteHeader(200)
+		}
+	})
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			mu.Lock()
+			defer mu.Unlock()
+			json.NewEncoder(w).Encode(st)
+		}
+	})
+	mux.HandleFunc("/sync", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			select {
+			case requests <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(200)
+		}
+	})
+	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			select {
+			case <-done:
+			default:
+				close(done)
+			}
+			w.WriteHeader(200)
+		}
+	})
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second}
+	go server.Serve(listener)
+	defer server.Close()
+	interval := time.Duration(c.Minutes) * time.Minute
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
+		case <-requests:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		mu.Lock()
+		st.Syncing = true
+		mu.Unlock()
+		n, e := syncOnce(c)
+		mu.Lock()
+		st.Syncing = false
+		st.Count = n
+		if e != nil {
+			st.LastError = e.Error()
+		} else {
+			st.LastError = ""
+			st.LastSuccess = time.Now().Format(time.RFC3339)
+		}
+		st.Next = time.Now().Add(interval).Format(time.RFC3339)
+		snapshot := st
+		mu.Unlock()
+		_ = atomicJSON(filepath.Join(configDir(), "status.json"), snapshot)
+		timer.Reset(interval)
+	}
+}
+func syncOnce(c config) (int, error) {
+	tmp, e := os.MkdirTemp("", "dingkb-sync-*")
+	if e != nil {
+		return 0, e
+	}
+	defer os.RemoveAll(tmp)
+	out, e := snapshot(c, tmp)
+	if e != nil {
+		return 0, e
+	}
+	s, e := openChatDB(out)
+	if e != nil {
+		return 0, e
+	}
+	defer s.db.Close()
+	return exportMessages(c.Root, s)
+}

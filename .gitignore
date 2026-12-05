@@ -1,0 +1,6 @@
+data/
+.cache/
+*.db
+*.db-wal
+*.db-shm
+*.exe
