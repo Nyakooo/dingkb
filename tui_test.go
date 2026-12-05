@@ -98,3 +98,46 @@ func TestTUIShowsLiveProgress(t *testing.T) {
 		t.Fatal("界面未显示完成")
 	}
 }
+func TestPhaseTrackerKeepsAllStages(t *testing.T) {
+	var tr phaseTracker
+	tr.update("扫描聊天记录", 10, 0)
+	tr.update("写入 SQLite", 1, 4)
+	tr.update("写入 SQLite", 4, 4)
+	tr.update("生成缩略图", 0, 3)
+	tr.finish()
+	if len(tr.phases) != 3 {
+		t.Fatalf("阶段数=%d", len(tr.phases))
+	}
+	if !tr.phases[0].Done || tr.phases[0].Completed != 10 {
+		t.Fatalf("第一阶段未正确完成: %+v", tr.phases[0])
+	}
+	if !tr.phases[1].Done || tr.phases[1].Completed != 4 || tr.phases[1].Total != 4 {
+		t.Fatalf("写入阶段未正确完成: %+v", tr.phases[1])
+	}
+	if !tr.phases[2].Done {
+		t.Fatalf("最后阶段未标记完成: %+v", tr.phases[2])
+	}
+}
+func TestFormatPhaseLines(t *testing.T) {
+	s := status{Syncing: true, Phase: "生成缩略图", Phases: []phaseStatus{
+		{Name: "写入 SQLite", Completed: 4, Total: 4, Done: true, DurationMs: 1200},
+		{Name: "生成缩略图", Completed: 1, Total: 4},
+	}}
+	lines := formatPhaseLines(s)
+	if len(lines) != 2 {
+		t.Fatalf("行数=%d", len(lines))
+	}
+	if !strings.Contains(lines[0], "✓ 写入 SQLite") || !strings.Contains(lines[0], "已完成 4/4") {
+		t.Fatalf("完成行不正确: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "● 生成缩略图") || !strings.Contains(lines[1], "1/4") {
+		t.Fatalf("进行中行不正确: %q", lines[1])
+	}
+	s.Syncing = false
+	s.Phase = "同步完成"
+	s.Count = 2
+	lines = formatPhaseLines(s)
+	if got := lines[len(lines)-1]; !strings.Contains(got, "同步完成") || !strings.Contains(got, "新增 2 条") {
+		t.Fatalf("完成摘要不正确: %q", got)
+	}
+}

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -33,6 +35,119 @@ func TestSQLMessagesIncludesReactions(t *testing.T) {
 	}
 }
 
+func TestConversationAvatarID(t *testing.T) {
+	db, e := openStore(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('1001:2002','张三','单聊')`,
+		`INSERT INTO conversations(id,name,kind) VALUES('3003','群','群聊')`,
+		`INSERT INTO avatars(uid,local_path) VALUES('2002','avatars/u.jpg')`,
+		`INSERT INTO avatars(uid,local_path) VALUES('g:3003','avatars/g.jpg')`,
+	} {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	list, e := sqlConversations(db, "1001", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	got := map[string]string{}
+	for _, c := range list {
+		got[c.ID] = c.AvatarID
+	}
+	if got["1001:2002"] != "2002" || got["3003"] != "g:3003" {
+		t.Fatalf("会话头像映射错误: %v", got)
+	}
+}
+
+func TestAdminEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	root := filepath.Join(dir, "kb")
+	if e := os.MkdirAll(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	cfg := config{Root: root, DataDir: filepath.Join(dir, "dt"), UID: "1001", Version: "3", Minutes: 10, Token: "tok"}
+	if e := saveConfig(&cfg); e != nil {
+		t.Fatal(e)
+	}
+	db, e := openStore(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	r, e := os.OpenRoot(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	h := webHandler(r, db, "1001")
+
+	get := httptest.NewRequest("GET", "http://127.0.0.1/api/admin", nil)
+	get.Host = "127.0.0.1:52745"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, get)
+	if w.Code != 200 {
+		t.Fatalf("GET /api/admin = %d: %s", w.Code, w.Body.String())
+	}
+	var view adminSnapshot
+	if e = json.Unmarshal(w.Body.Bytes(), &view); e != nil {
+		t.Fatal(e)
+	}
+	if view.Config.UID != "1001" || view.Status.Running {
+		t.Fatalf("管理信息错误: %+v", view)
+	}
+
+	noType := httptest.NewRequest("POST", "http://127.0.0.1/api/admin/config", strings.NewReader(`{}`))
+	noType.Host = "127.0.0.1:52745"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, noType)
+	if w.Code != 415 {
+		t.Fatalf("缺少 JSON Content-Type 应返回 415，实际 %d", w.Code)
+	}
+
+	badOrigin := httptest.NewRequest("POST", "http://127.0.0.1/api/admin/config", strings.NewReader(`{}`))
+	badOrigin.Host = "127.0.0.1:52745"
+	badOrigin.Header.Set("Content-Type", "application/json")
+	badOrigin.Header.Set("Origin", "http://evil.example")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, badOrigin)
+	if w.Code != 403 {
+		t.Fatalf("跨站 Origin 应返回 403，实际 %d", w.Code)
+	}
+
+	body, _ := json.Marshal(adminSettings{Root: filepath.Join(dir, "kb2"), DataDir: filepath.Join(dir, "dt2"), UID: "2002", Version: "2", Minutes: 5})
+	save := httptest.NewRequest("POST", "http://127.0.0.1/api/admin/config", bytes.NewReader(body))
+	save.Host = "127.0.0.1:52745"
+	save.Header.Set("Content-Type", "application/json")
+	save.Header.Set("Origin", "http://127.0.0.1:52745")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, save)
+	if w.Code != 200 {
+		t.Fatalf("保存配置失败 %d: %s", w.Code, w.Body.String())
+	}
+	got, e := loadConfig()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.UID != "2002" || got.Version != "2" || got.Minutes != 5 || got.Token != "tok" {
+		t.Fatalf("配置未正确保存: %+v", got)
+	}
+
+	bad := httptest.NewRequest("POST", "http://127.0.0.1/api/admin/action", strings.NewReader(`{"action":"nope"}`))
+	bad.Host = "127.0.0.1:52745"
+	bad.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, bad)
+	if w.Code != 400 {
+		t.Fatalf("未知操作应返回 400，实际 %d", w.Code)
+	}
+}
+
 func TestWebLocalAccessAndPagination(t *testing.T) {
 	dir := t.TempDir()
 	db, e := openStore(dir)
@@ -55,7 +170,7 @@ func TestWebLocalAccessAndPagination(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer root.Close()
-	h := webHandler(root, db)
+	h := webHandler(root, db, "1001")
 	request := func(target, host string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", target, nil)
 		r.Host = host
@@ -115,12 +230,12 @@ func TestSearchMessagesAndWildcards(t *testing.T) {
 		}
 	}
 	for _, q := range []string{"进度", "今天进", "100%", "项目"} {
-		got, e := sqlConversations(db, q)
+		got, e := sqlConversations(db, "", q)
 		if e != nil || len(got) != 1 {
 			t.Fatalf("搜索失败 %q %v", q, e)
 		}
 	}
-	got, e := sqlConversations(db, "不存在")
+	got, e := sqlConversations(db, "", "不存在")
 	if e != nil || len(got) != 0 {
 		t.Fatal("不应匹配", e)
 	}

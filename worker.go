@@ -18,16 +18,52 @@ import (
 
 const address = "127.0.0.1:47639"
 
+type phaseStatus struct {
+	Name       string `json:"name"`
+	Completed  int    `json:"completed"`
+	Total      int    `json:"total"`
+	Done       bool   `json:"done"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+}
+
 type status struct {
-	Running     bool   `json:"running"`
-	Syncing     bool   `json:"syncing"`
-	LastSuccess string `json:"last_success"`
-	LastError   string `json:"last_error"`
-	Next        string `json:"next"`
-	Count       int    `json:"count"`
-	Phase       string `json:"phase,omitempty"`
-	Completed   int    `json:"completed"`
-	Total       int    `json:"total"`
+	Running     bool          `json:"running"`
+	Syncing     bool          `json:"syncing"`
+	LastSuccess string        `json:"last_success"`
+	LastError   string        `json:"last_error"`
+	Next        string        `json:"next"`
+	Count       int           `json:"count"`
+	Phase       string        `json:"phase,omitempty"`
+	Completed   int           `json:"completed"`
+	Total       int           `json:"total"`
+	Phases      []phaseStatus `json:"phases,omitempty"`
+}
+
+// phaseTracker 记录一次同步中各阶段的顺序、完成状态与耗时。
+type phaseTracker struct {
+	phases []phaseStatus
+	start  time.Time
+}
+
+func (t *phaseTracker) update(name string, completed, total int) {
+	now := time.Now()
+	if n := len(t.phases); n == 0 || t.phases[n-1].Name != name {
+		if n > 0 && !t.phases[n-1].Done {
+			t.phases[n-1].Done = true
+			t.phases[n-1].DurationMs = now.Sub(t.start).Milliseconds()
+		}
+		t.phases = append(t.phases, phaseStatus{Name: name})
+		t.start = now
+	}
+	p := &t.phases[len(t.phases)-1]
+	p.Completed, p.Total = completed, total
+}
+
+func (t *phaseTracker) finish() {
+	if n := len(t.phases); n > 0 && !t.phases[n-1].Done {
+		t.phases[n-1].Done = true
+		t.phases[n-1].DurationMs = time.Since(t.start).Milliseconds()
+	}
 }
 
 func callWorker(action string) error {
@@ -224,13 +260,21 @@ func worker() error {
 		st.Syncing = true
 		st.Phase, st.Completed, st.Total = "准备同步", 0, 0
 		st.Count, st.LastError, st.Next = 0, "", ""
+		st.Phases = nil
+		tracker := phaseTracker{}
 		mu.Unlock()
 		n, e := syncOnceProgress(ctx, c, func(phase string, completed, total int) {
 			mu.Lock()
+			tracker.update(phase, completed, total)
 			st.Phase, st.Completed, st.Total = phase, completed, total
+			st.Phases = append([]phaseStatus(nil), tracker.phases...)
 			mu.Unlock()
 		})
 		mu.Lock()
+		if e == nil {
+			tracker.finish()
+		}
+		st.Phases = append([]phaseStatus(nil), tracker.phases...)
 		st.Syncing = false
 		st.Count = n
 		if errors.Is(e, context.Canceled) {

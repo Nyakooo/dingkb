@@ -28,11 +28,12 @@ var webFiles embed.FS
 const webPort = 52745
 
 type webConversation struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Kind   string `json:"kind"`
-	Latest string `json:"latest"`
-	Count  int    `json:"count"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Latest   string `json:"latest"`
+	Count    int    `json:"count"`
+	AvatarID string `json:"avatar_id,omitempty"`
 }
 type pageCursor struct {
 	Timestamp int64  `json:"t"`
@@ -43,7 +44,7 @@ type messagePage struct {
 	Next     string          `json:"next"`
 }
 
-func sqlConversations(db *sql.DB, q string) ([]webConversation, error) {
+func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	q = strings.TrimSpace(q)
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
 	query := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) FROM conversations c WHERE ?='' OR c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
@@ -69,7 +70,38 @@ func sqlConversations(db *sql.DB, q string) ([]webConversation, error) {
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
+	keys := map[string]bool{}
+	if arows, err := db.Query(`SELECT uid FROM avatars`); err == nil {
+		for arows.Next() {
+			var k string
+			if arows.Scan(&k) == nil {
+				keys[k] = true
+			}
+		}
+		arows.Close()
+	}
+	for i := range out {
+		key := ""
+		if out[i].Kind == "群聊" {
+			key = "g:" + out[i].ID
+		} else if parts := strings.Split(out[i].ID, ":"); len(parts) == 2 {
+			switch {
+			case parts[0] == uid:
+				key = parts[1]
+			case parts[1] == uid:
+				key = parts[0]
+			default:
+				key = parts[0]
+			}
+		}
+		if keys[key] {
+			out[i].AvatarID = key
+		}
+	}
+	return out, nil
 }
 func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 	out := messagePage{Messages: []storedMessage{}}
@@ -148,7 +180,7 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 	}
 	return out, nil
 }
-func webHandler(root *os.Root, db *sql.DB) http.Handler {
+func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -159,7 +191,7 @@ func webHandler(root *os.Root, db *sql.DB) http.Handler {
 		b, _ := webFiles.ReadFile("web/index.html")
 		w.Write(b)
 	})
-	for _, name := range []string{"app.js", "markdown.js", "style.css"} {
+	for _, name := range []string{"app.js", "admin.js", "markdown.js", "style.css"} {
 		n := name
 		mux.HandleFunc("/"+n, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := webFiles.ReadFile("web/" + n)
@@ -172,7 +204,7 @@ func webHandler(root *os.Root, db *sql.DB) http.Handler {
 		})
 	}
 	mux.HandleFunc("/api/conversations", func(w http.ResponseWriter, r *http.Request) {
-		v, e := sqlConversations(db, r.URL.Query().Get("q"))
+		v, e := sqlConversations(db, uid, r.URL.Query().Get("q"))
 		if e != nil {
 			http.Error(w, "读取会话失败", 500)
 			return
@@ -235,13 +267,29 @@ func webHandler(root *os.Root, db *sql.DB) http.Handler {
 		w.Header().Set("Content-Disposition", "attachment")
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
+	mux.HandleFunc("/api/admin", adminGet)
+	mux.HandleFunc("/api/admin/config", adminSave)
+	mux.HandleFunc("/api/admin/action", adminAction)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, e := net.SplitHostPort(r.Host)
 		if e != nil || host != "127.0.0.1" {
 			http.Error(w, "invalid host", 403)
 			return
 		}
-		if r.Method != "GET" {
+		if r.Method == "POST" {
+			if r.URL.Path != "/api/admin/config" && r.URL.Path != "/api/admin/action" {
+				http.Error(w, "method not allowed", 405)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				http.Error(w, "unsupported content type", 415)
+				return
+			}
+			if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host {
+				http.Error(w, "invalid origin", 403)
+				return
+			}
+		} else if r.Method != "GET" {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
@@ -281,5 +329,5 @@ func runWeb() error {
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Start()
-	return http.Serve(listener, webHandler(root, db))
+	return http.Serve(listener, webHandler(root, db, c.UID))
 }

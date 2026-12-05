@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestGroupAvatarMedia(t *testing.T) {
+	if got := groupAvatarMedia(`$:[{"uId":"1"}]`, "@group1"); got != "@group1" {
+		t.Fatalf("应优先群图标: %s", got)
+	}
+	if got := groupAvatarMedia("@user1", ""); got != "@user1" {
+		t.Fatalf("应回退到 icon: %s", got)
+	}
+	if got := groupAvatarMedia(`$:[{"uId":"1"}]`, ""); got != "" {
+		t.Fatalf("成员列表不应作为头像: %s", got)
+	}
+}
+
 func TestAvatarFileByMedia(t *testing.T) {
 	dir := t.TempDir()
 	avatarDir := filepath.Join(dir, "AvatarFiles")

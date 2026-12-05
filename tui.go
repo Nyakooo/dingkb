@@ -90,6 +90,110 @@ func formatProgress(s status) string {
 	}
 	return s.Phase + "（进度待统计）"
 }
+func phaseUnit(name string) string {
+	switch name {
+	case "写入 Markdown", "导入已有聊天记录":
+		return "个文件"
+	case "解析图片信息", "写入 SQLite", "扫描聊天记录":
+		return "条"
+	case "生成缩略图":
+		return "张"
+	case "同步头像", "同步群头像":
+		return "个"
+	default:
+		return "项"
+	}
+}
+
+func formatElapsed(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000)
+}
+
+// formatPhaseLines 把同步阶段渲染为多行清单：完成打勾，当前显示进度。
+func formatPhaseLines(s status) []string {
+	if len(s.Phases) == 0 {
+		if p := formatProgress(s); p != "" {
+			return []string{p}
+		}
+		return nil
+	}
+	green := lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	yellow := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	red := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	out := make([]string, 0, len(s.Phases)+1)
+	for i, p := range s.Phases {
+		last := i == len(s.Phases)-1
+		icon, style := "○", dim
+		switch {
+		case p.Done:
+			icon, style = "✓", green
+		case last && (s.Phase == "同步失败" || s.Phase == "已停止"):
+			icon, style = "✗", red
+		case last && s.Syncing:
+			icon, style = "●", yellow
+		}
+		line := style.Render(icon+" "+p.Name) + "  " + phaseDetail(p, s, last)
+		out = append(out, strings.TrimRight(line, " "))
+	}
+	if !s.Syncing {
+		switch s.Phase {
+		case "同步完成":
+			out = append(out, green.Render(fmt.Sprintf("✓ 同步完成 · 新增 %d 条", s.Count)))
+		case "同步失败":
+			out = append(out, red.Render("✗ 同步失败"))
+		case "已停止":
+			out = append(out, yellow.Render("■ 同步已停止"))
+		}
+	}
+	return out
+}
+
+func phaseDetail(p phaseStatus, s status, last bool) string {
+	unit := phaseUnit(p.Name)
+	if p.Total > 0 {
+		pct := p.Completed * 100 / p.Total
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		if p.Done {
+			d := fmt.Sprintf("已完成 %d/%d %s", p.Completed, p.Total, unit)
+			if p.DurationMs > 0 {
+				d += " · " + formatElapsed(p.DurationMs)
+			}
+			return d
+		}
+		filled := pct * 16 / 100
+		return fmt.Sprintf("[%s%s] %d%%  %d/%d %s", strings.Repeat("█", filled), strings.Repeat("░", 16-filled), pct, p.Completed, p.Total, unit)
+	}
+	if p.Done {
+		d := "已完成"
+		if p.Completed > 0 {
+			d += fmt.Sprintf(" · %d %s", p.Completed, unit)
+		}
+		if p.DurationMs > 0 {
+			d += " · " + formatElapsed(p.DurationMs)
+		}
+		return d
+	}
+	if last && (s.Phase == "同步失败" || s.Phase == "已停止") {
+		return "已中断"
+	}
+	if last && s.Syncing {
+		if p.Completed > 0 {
+			return fmt.Sprintf("进行中… 已发现 %d %s", p.Completed, unit)
+		}
+		return "进行中…"
+	}
+	return ""
+}
+
 func (m tuiModel) value() string {
 	switch m.cursor {
 	case 0:
@@ -282,8 +386,8 @@ func (m tuiModel) View() string {
 		fmt.Fprintf(&b, "  状态读取失败：%s\n\n", m.statusErr)
 	} else if m.state.Running {
 		fmt.Fprintln(&b, "  后台：运行中")
-		if p := formatProgress(m.state); p != "" {
-			fmt.Fprintf(&b, "  %s\n", p)
+		for _, line := range formatPhaseLines(m.state) {
+			fmt.Fprintf(&b, "  %s\n", line)
 		}
 		fmt.Fprintln(&b)
 	} else {

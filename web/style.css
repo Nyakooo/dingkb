@@ -16,3 +16,45 @@
 .notice-body{max-width:82%;text-align:center;color:#8b95a7;font-size:12px;line-height:1.9;overflow-wrap:anywhere}
 .notice-body a{color:#2f6feb;text-decoration:none}
 .notice-body a:hover{text-decoration:underline}
+/* 管理模块：与聊天页分离的本地控制面板。 */
+.main-footer[hidden]{display:none}
+.admin{flex:1;min-height:0;overflow:auto;padding:34px max(28px,calc((100% - 980px)/2));background:radial-gradient(ellipse at 80% 0%,#f2f6fd 0,transparent 42%),#f8fafd}
+.admin[hidden]{display:none}
+.admin-inner{max-width:980px;margin:0 auto}
+.admin-head{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:20px}
+.admin-title{font-size:24px;letter-spacing:-.6px;margin:7px 0 5px;color:#25334a}
+.admin-sub{font-size:13px;color:#8795a8;margin:0}
+.admin-msg{font-size:12px;color:#3f8266;min-height:18px;text-align:right;max-width:340px}
+.admin-msg.bad{color:#b64b4b}
+.admin-grid{display:grid;grid-template-columns:1.08fr .92fr;gap:20px;align-items:start}
+.card{background:#fff;border:1px solid #e7edf5;border-radius:16px;padding:22px 24px;box-shadow:0 4px 18px #1c345c08}
+.card h3{font-size:15px;margin:0 0 16px;color:#2b3a51}
+.status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px}
+.status-item{min-width:0;font-size:13px}
+.status-item span{display:block;font-size:11px;color:#93a1b5;margin-bottom:3px}
+.status-item strong{display:block;font-weight:600;color:#2c3a51;overflow-wrap:anywhere;white-space:normal}
+.status-ok{color:#2f8c68!important}
+.status-bad{color:#b64b4b!important}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.btn{border:1px solid #e3e9f2;background:#fff;border-radius:9px;padding:9px 14px;font:inherit;font-size:13px;color:#44546c;cursor:pointer;transition:background .15s,border-color .15s}
+.btn:hover:not(:disabled){background:#f4f7fc;border-color:#d7e0ee}
+.btn.primary{background:#3569e8;border-color:#3569e8;color:#fff}
+.btn.primary:hover:not(:disabled){background:#2c5cd2;border-color:#2c5cd2}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.phases{margin-top:16px;border-top:1px solid #eef2f7;padding-top:14px;display:flex;flex-direction:column;gap:8px}
+.phase{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:7px;align-items:center;font-size:12.5px;color:#5b6c82}
+.phase-icon{font-size:12px;line-height:1}
+.phase-name{overflow-wrap:anywhere}
+.phase-detail{color:#95a3b6;font-size:11.5px;white-space:nowrap}
+.phase.done .phase-icon{color:#3f9a72}
+.phase.current{color:#2f57b5;font-weight:600}
+.phase.current .phase-icon{color:#4476e0}
+.phase.failed{color:#b64b4b}
+.phase-bar{grid-column:2/4;height:5px;border-radius:4px;background:#eef2f7;overflow:hidden;margin-top:-2px}
+.phase-bar i{display:block;height:100%;border-radius:4px;background:#5c87ef}
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:14px;font-size:12px;color:#7d8ba0}
+.field input,.field select{height:38px;border:1px solid #e4eaf2;border-radius:9px;padding:0 10px;font:inherit;font-size:13px;color:#2c3a51;background:#fbfcfe;outline:none;min-width:0}
+.field input:focus,.field select:focus{border-color:#8cacf7;box-shadow:0 0 0 3px #dfe9ff;background:#fff}
+.admin-note{font-size:12px;color:#98a5b7;line-height:1.7;margin:16px 2px 0}
+@media(max-width:860px){.admin{padding:24px 18px}.admin-grid{grid-template-columns:1fr}.admin-head{flex-direction:column;align-items:flex-start}.admin-msg{text-align:left}}
+

@@ -53,7 +53,7 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 	}
 
 	var done atomic.Int64
-	return forEachConcurrent(ctx, len(uids), syncWorkers(), func(_ context.Context, i int) error {
+	e = forEachConcurrent(ctx, len(uids), syncWorkers(), func(_ context.Context, i int) error {
 		uid := uids[i]
 		defer func() {
 			n := int(done.Add(1))
@@ -78,6 +78,89 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET local_path=excluded.local_path`, uid, rel)
 		return e
 	})
+	if e != nil {
+		return e
+	}
+	return syncGroupAvatars(ctx, db, c, s, progress)
+}
+
+// syncGroupAvatars 把群聊图标同步到 avatars 表，键为 "g:<会话ID>"。
+func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progress func(string, int, int)) error {
+	media := map[string]string{}
+	rows, e := s.db.Query(`SELECT cid, coalesce(icon,''), coalesce(groupIcon,'') FROM tbconversation`)
+	if e != nil {
+		return nil
+	}
+	for rows.Next() {
+		var cid, icon, groupIcon string
+		if e = rows.Scan(&cid, &icon, &groupIcon); e != nil {
+			rows.Close()
+			return e
+		}
+		if m := groupAvatarMedia(icon, groupIcon); m != "" {
+			media[cid] = m
+		}
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+
+	var cids []string
+	local, e := db.Query(`SELECT id FROM conversations WHERE kind='群聊'`)
+	if e != nil {
+		return e
+	}
+	for local.Next() {
+		var cid string
+		if e = local.Scan(&cid); e != nil {
+			local.Close()
+			return e
+		}
+		cids = append(cids, cid)
+	}
+	e = local.Err()
+	local.Close()
+	if e != nil {
+		return e
+	}
+	if progress != nil {
+		progress("同步群头像", 0, len(cids))
+	}
+	var done atomic.Int64
+	return forEachConcurrent(ctx, len(cids), syncWorkers(), func(_ context.Context, i int) error {
+		cid := cids[i]
+		defer func() {
+			n := int(done.Add(1))
+			if progress != nil && (n%8 == 0 || n == len(cids)) {
+				progress("同步群头像", n, len(cids))
+			}
+		}()
+		src := avatarFileByMedia(c.DataDir, media[cid])
+		if src == "" {
+			return nil
+		}
+		ext := safeExtension(filepath.Base(src))
+		key := "g:" + cid
+		rel := filepath.ToSlash(filepath.Join("avatars", idHash(key+"\x00"+filepath.Base(src))+ext))
+		if e := copyResource(src, filepath.Join(c.Root, filepath.FromSlash(rel))); e != nil {
+			return nil
+		}
+		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET local_path=excluded.local_path`, key, rel)
+		return e
+	})
+}
+
+// groupAvatarMedia 从会话字段里挑出可用于群头像的 mediaId。
+func groupAvatarMedia(icon, groupIcon string) string {
+	for _, v := range []string{groupIcon, icon} {
+		v = strings.TrimSpace(v)
+		if strings.HasPrefix(v, "@") && !strings.Contains(v, "$:[") {
+			return v
+		}
+	}
+	return ""
 }
 
 // avatarFileByMedia 在钉钉 AvatarFiles 缓存里找指定 mediaId 的头像，优先大图。
