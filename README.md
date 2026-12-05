@@ -30,3 +30,8 @@ TUI 使用方向键或 `j/k` 选择、Enter 编辑或执行、`q` 退出；编�
 
 同步配置和状态位于 `%APPDATA%\DingKB`。`dingkb.db` 运行时可能伴随 `-wal`、`-shm` 文件；备份时请先停止后台与网页，再复制整个 DingKB 数据目录。源码参考 [dingwave-V3](https://github.com/E2ern1ty/dingwave-V3)，许可见 `THIRD_PARTY_LICENSES/dingwave-V3.txt`。
 
+## 许可
+
+本项目采用 [Apache License 2.0](LICENSE) 许可，Copyright 2026 Nyakooo。第三方组件与参考实现的许可见 `THIRD_PARTY_LICENSES/`。
+
+
