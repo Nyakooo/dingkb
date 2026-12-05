@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/md5"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,5 +119,45 @@ func TestSyncEncryptedSnapshot(t *testing.T) {
 		if e != nil || n != 1-i {
 			t.Fatalf("cycle %d: count=%d err=%v", i, n, e)
 		}
+	}
+}
+func TestCancelExportBeforeWrite(t *testing.T) {
+	s := fixture(t)
+	root := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n, e := exportMessagesContext(ctx, root, s)
+	if n != 0 || !errors.Is(e, context.Canceled) {
+		t.Fatalf("count=%d error=%v", n, e)
+	}
+	idx, e := readIndex(root)
+	if e != nil || len(idx.Messages) != 0 {
+		t.Fatal("取消前不应写入消息")
+	}
+}
+func TestProgressReportsCompletedFiles(t *testing.T) {
+	s := fixture(t)
+	root := t.TempDir()
+	var phases []string
+	var lastDone, lastTotal int
+	n, e := exportMessagesProgress(context.Background(), root, s, func(phase string, done, total int) {
+		phases = append(phases, phase)
+		if phase == "写入 Markdown" {
+			lastDone, lastTotal = done, total
+		}
+	})
+	if e != nil || n != 1 || lastDone != 1 || lastTotal != 1 {
+		t.Fatalf("count=%d progress=%d/%d error=%v", n, lastDone, lastTotal, e)
+	}
+	if len(phases) < 3 {
+		t.Fatal("缺少阶段进度")
+	}
+	n, e = exportMessagesProgress(context.Background(), root, s, func(phase string, done, total int) {
+		if phase == "写入 Markdown" {
+			lastDone, lastTotal = done, total
+		}
+	})
+	if e != nil || n != 0 || lastDone != 0 || lastTotal != 0 {
+		t.Fatalf("空增量进度错误: %d/%d %v", lastDone, lastTotal, e)
 	}
 }

@@ -6,13 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -149,10 +147,10 @@ func discoverUID(dir string) string {
 	}
 	return ""
 }
-func tui() error {
+func initialConfig() (config, error) {
 	c, e := loadConfig()
 	if e != nil {
-		return e
+		return c, e
 	}
 	if c.DataDir == "" {
 		dirs := discover()
@@ -167,69 +165,5 @@ func tui() error {
 	if c.UID == "" && c.DataDir != "" && c.Version == "3" {
 		c.UID = discoverUID(c.DataDir)
 	}
-	reader := bufio.NewReader(os.Stdin)
-	for {
-		fmt.Printf("\nDingKB  本地钉钉知识库\n\n1. 文档路径: %s\n2. 钉钉账号目录: %s\n3. UID: %s\n4. 数据库版本: %s\n5. 同步间隔: %d 分钟\n6. 保存设置\n7. 查看状态\n8. 启动后台\n9. 停止后台\n10. 立即同步\n0. 退出\n请选择: ", c.Root, c.DataDir, c.UID, c.Version, c.Minutes)
-		line, e := reader.ReadString('\n')
-		if e != nil {
-			return nil
-		}
-		choice := strings.TrimSpace(line)
-		if choice == "0" {
-			return nil
-		}
-		if choice >= "1" && choice <= "5" && len(choice) == 1 {
-			fmt.Print("输入新值（留空保持）: ")
-			v, e := reader.ReadString('\n')
-			if e != nil {
-				return e
-			}
-			v = strings.TrimSpace(v)
-			if v == "" {
-				continue
-			}
-			switch choice {
-			case "1":
-				c.Root = v
-			case "2":
-				c.DataDir = v
-			case "3":
-				c.UID = v
-			case "4":
-				if v != "2" && v != "3" {
-					fmt.Println("版本只能是 2 或 3")
-				} else {
-					c.Version = v
-				}
-			case "5":
-				n, e := strconv.Atoi(v)
-				if e != nil || n < 1 {
-					fmt.Println("请输入大于 0 的整数")
-				} else {
-					c.Minutes = n
-				}
-			}
-			continue
-		}
-		switch choice {
-		case "6":
-			e = saveConfig(&c)
-		case "7":
-			e = printStatus()
-		case "8":
-			e = saveConfig(&c)
-			if e == nil {
-				e = startWorker()
-			}
-		case "9":
-			e = commandWorker("stop")
-		case "10":
-			e = commandWorker("sync")
-		}
-		if e != nil {
-			fmt.Println("错误:", e)
-		} else if choice == "6" {
-			fmt.Println("设置已保存，重启后台进程后生效。")
-		}
-	}
+	return c, nil
 }

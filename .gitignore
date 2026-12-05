@@ -1,5 +1,9 @@
 data/
 .cache/
+.dingkb/
+单聊/
+群聊/
+config.local.json
 *.db
 *.db-wal
 *.db-shm

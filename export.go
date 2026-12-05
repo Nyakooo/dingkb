@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -113,6 +114,9 @@ func commitPending(root string, idx *indexFile) error {
 	return os.Remove(p)
 }
 func readItems(s *chatStore) ([]item, error) {
+	return readItemsProgress(s, nil)
+}
+func readItemsProgress(s *chatStore, progress func(string, int, int)) ([]item, error) {
 	query := []string{}
 	for _, t := range s.tables {
 		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,content,attachments,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, t))
@@ -145,12 +149,21 @@ func readItems(s *chatStore) ([]item, error) {
 		}
 		x.text = messageText(x.kind, x.raw)
 		out = append(out, x)
+		if progress != nil && len(out)%256 == 0 {
+			progress("扫描聊天记录", len(out), 0)
+		}
 	}
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
 	rows.Close()
+	if progress != nil {
+		progress("解析图片信息", 0, len(out))
+	}
 	for i := range out {
+		if progress != nil && i%128 == 0 {
+			progress("解析图片信息", i, len(out))
+		}
 		if out[i].kind == 2 || strings.Contains(out[i].text, "[图片]") {
 			ir, e := s.db.Query(`SELECT local_path FROM im_image_info WHERE cid=? AND mid=?`, out[i].cid, out[i].mid)
 			if e != nil {
@@ -266,6 +279,15 @@ func copyAsset(src, dest string) error {
 	return e
 }
 func exportMessages(root string, s *chatStore) (int, error) {
+	return exportMessagesContext(context.Background(), root, s)
+}
+func exportMessagesContext(ctx context.Context, root string, s *chatStore) (int, error) {
+	return exportMessagesProgress(ctx, root, s, nil)
+}
+func exportMessagesProgress(ctx context.Context, root string, s *chatStore, progress func(string, int, int)) (int, error) {
+	if progress != nil {
+		progress("读取同步索引", 0, 0)
+	}
 	idx, e := readIndex(root)
 	if e != nil {
 		return 0, e
@@ -273,7 +295,10 @@ func exportMessages(root string, s *chatStore) (int, error) {
 	if e = commitPending(root, &idx); e != nil {
 		return 0, e
 	}
-	items, e := readItems(s)
+	if progress != nil {
+		progress("读取并解析聊天记录", 0, 0)
+	}
+	items, e := readItemsProgress(s, progress)
 	if e != nil {
 		return 0, e
 	}
@@ -300,8 +325,14 @@ func exportMessages(root string, s *chatStore) (int, error) {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
+	if progress != nil {
+		progress("写入 Markdown", 0, len(paths))
+	}
 	count := 0
-	for _, p := range paths {
+	for i, p := range paths {
+		if e := ctx.Err(); e != nil {
+			return count, e
+		}
 		list := groups[p]
 		var content strings.Builder
 		keys := []string{}
@@ -354,6 +385,9 @@ func exportMessages(root string, s *chatStore) (int, error) {
 			return count, e
 		}
 		count += len(list)
+		if progress != nil {
+			progress("写入 Markdown", i+1, len(paths))
+		}
 	}
 	return count, nil
 }

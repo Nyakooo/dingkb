@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,9 @@ type status struct {
 	LastError   string `json:"last_error"`
 	Next        string `json:"next"`
 	Count       int    `json:"count"`
+	Phase       string `json:"phase,omitempty"`
+	Completed   int    `json:"completed"`
+	Total       int    `json:"total"`
 }
 
 func callWorker(action string) error {
@@ -48,20 +52,27 @@ func callWorker(action string) error {
 	return nil
 }
 func commandWorker(action string) error {
+	return commandWorkerOutput(action, true)
+}
+func commandWorkerOutput(action string, output bool) error {
 	if e := callWorker(action); e != nil {
 		return e
 	}
 	if action == "stop" {
 		for i := 0; i < 300; i++ {
 			if callWorker("ping") != nil {
-				fmt.Println("后台进程已停止")
+				if output {
+					fmt.Println("后台进程已停止")
+				}
 				return nil
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 		return errors.New("后台仍在完成当前同步，请稍后使用 status 查看")
 	}
-	fmt.Println(map[string]string{"stop": "停止请求已发送", "sync": "同步请求已发送"}[action])
+	if output {
+		fmt.Println(map[string]string{"stop": "停止请求已发送", "sync": "同步请求已发送"}[action])
+	}
 	return nil
 }
 func printStatus() error {
@@ -92,10 +103,13 @@ func printStatus() error {
 	if e = json.NewDecoder(r.Body).Decode(&s); e != nil {
 		return e
 	}
-	fmt.Printf("状态：运行中（同步中：%v）\n上次成功：%s\n下次同步：%s\n最近新增：%d\n最近错误：%s\n", s.Syncing, s.LastSuccess, s.Next, s.Count, s.LastError)
+	fmt.Printf("状态：运行中（同步中：%v）\n%s\n上次成功：%s\n下次同步：%s\n最近新增：%d\n最近错误：%s\n", s.Syncing, formatProgress(s), s.LastSuccess, s.Next, s.Count, s.LastError)
 	return nil
 }
 func startWorker() error {
+	return startWorkerOutput(true)
+}
+func startWorkerOutput(output bool) error {
 	c, e := loadConfig()
 	if e != nil {
 		return e
@@ -119,7 +133,9 @@ func startWorker() error {
 	for i := 0; i < 40; i++ {
 		time.Sleep(100 * time.Millisecond)
 		if callWorker("ping") == nil {
-			fmt.Println("后台进程已启动")
+			if output {
+				fmt.Println("后台进程已启动")
+			}
 			return nil
 		}
 	}
@@ -146,6 +162,9 @@ func worker() error {
 		st.Syncing = false
 	}
 	done := make(chan struct{})
+	var stopOnce sync.Once
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	requests := make(chan struct{}, 1)
 	mux := http.NewServeMux()
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
@@ -178,11 +197,7 @@ func worker() error {
 	})
 	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
 		if auth(w, r) {
-			select {
-			case <-done:
-			default:
-				close(done)
-			}
+			stopOnce.Do(func() { close(done); cancel() })
 			w.WriteHeader(200)
 		}
 	})
@@ -207,14 +222,24 @@ func worker() error {
 		}
 		mu.Lock()
 		st.Syncing = true
+		st.Phase, st.Completed, st.Total = "准备同步", 0, 0
 		mu.Unlock()
-		n, e := syncOnce(c)
+		n, e := syncOnceProgress(ctx, c, func(phase string, completed, total int) {
+			mu.Lock()
+			st.Phase, st.Completed, st.Total = phase, completed, total
+			mu.Unlock()
+		})
 		mu.Lock()
 		st.Syncing = false
 		st.Count = n
-		if e != nil {
+		if errors.Is(e, context.Canceled) {
+			st.Phase = "已停止"
+			st.LastError = "同步已停止，下次启动将继续"
+		} else if e != nil {
+			st.Phase = "同步失败"
 			st.LastError = e.Error()
 		} else {
+			st.Phase = "同步完成"
 			st.LastError = ""
 			st.LastSuccess = time.Now().Format(time.RFC3339)
 		}
@@ -226,6 +251,15 @@ func worker() error {
 	}
 }
 func syncOnce(c config) (int, error) {
+	return syncOnceContext(context.Background(), c)
+}
+func syncOnceContext(ctx context.Context, c config) (int, error) {
+	return syncOnceProgress(ctx, c, nil)
+}
+func syncOnceProgress(ctx context.Context, c config, progress func(string, int, int)) (int, error) {
+	if progress != nil {
+		progress("创建并校验数据库快照", 0, 0)
+	}
 	tmp, e := os.MkdirTemp("", "dingkb-sync-*")
 	if e != nil {
 		return 0, e
@@ -240,5 +274,5 @@ func syncOnce(c config) (int, error) {
 		return 0, e
 	}
 	defer s.db.Close()
-	return exportMessages(c.Root, s)
+	return exportMessagesProgress(ctx, c.Root, s, progress)
 }
