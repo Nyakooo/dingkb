@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
-
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -294,6 +294,11 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 				if _, e = tx.Exec(`UPDATE messages SET body=? WHERE key=? AND body<>?`, body, x.key, body); e != nil {
 					break
 				}
+				if x.sender != "" && x.sender != "未知发送人" {
+					if _, e = tx.Exec(`UPDATE messages SET sender=? WHERE key=? AND sender<>?`, x.sender, x.key, x.sender); e != nil {
+						break
+					}
+				}
 			}
 			if _, e = tx.Exec(`INSERT INTO message_source(message_key,raw_content,raw_attachments) VALUES(?,?,?) ON CONFLICT(message_key) DO UPDATE SET raw_content=excluded.raw_content,raw_attachments=excluded.raw_attachments`, x.key, x.raw, x.attachments); e != nil {
 				break
@@ -359,6 +364,9 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	if progress != nil {
 		progress("检查缺失资源", 0, 0)
 	}
+	if e = backfillImageAssets(db); e != nil {
+		return count, e
+	}
 	if e = recoverMissingAssets(ctx, db, c.Root, candidates, progress); e != nil {
 		return count, e
 	}
@@ -382,10 +390,11 @@ type storedMessageState struct {
 	body      string
 	reactions string
 	notice    bool
+	sender    string
 }
 
 func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) {
-	rows, e := db.Query(`SELECT key, body, reactions, notice FROM messages`)
+	rows, e := db.Query(`SELECT key, body, reactions, notice, sender FROM messages`)
 	if e != nil {
 		return nil, e
 	}
@@ -395,7 +404,7 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 		var k string
 		var st storedMessageState
 		var notice int
-		if e = rows.Scan(&k, &st.body, &st.reactions, &notice); e != nil {
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender); e != nil {
 			return nil, e
 		}
 		st.notice = notice != 0
@@ -409,7 +418,7 @@ func pendingItems(items []item, known map[string]storedMessageState) []item {
 	out := make([]item, 0, len(items))
 	for _, x := range items {
 		old, ok := known[x.key]
-		if !ok || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice {
+		if !ok || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
 			out = append(out, x)
 		}
 	}
@@ -421,6 +430,47 @@ func itemBody(x item) string {
 		return fmt.Sprintf("[未识别消息类型 %d]", x.kind)
 	}
 	return x.text
+}
+
+// backfillImageAssets 为缺少资源记录的图片消息补建记录，兼容新版钉钉不再写 im_image_info 的情况。
+func backfillImageAssets(db *sql.DB) error {
+	rows, e := db.Query(`SELECT m.key,ms.raw_content FROM messages m JOIN message_source ms ON ms.message_key=m.key WHERE m.content_type=2 AND NOT EXISTS(SELECT 1 FROM assets a WHERE a.message_key=m.key)`)
+	if e != nil {
+		return e
+	}
+	type image struct{ key, name, path string }
+	var images []image
+	for rows.Next() {
+		var key, raw string
+		if e = rows.Scan(&key, &raw); e != nil {
+			rows.Close()
+			return e
+		}
+		var c struct {
+			Filepath string `json:"filepath"`
+			Filename string `json:"filename"`
+		}
+		if json.Unmarshal([]byte(raw), &c) != nil || !filepath.IsAbs(c.Filepath) {
+			continue
+		}
+		name := c.Filename
+		if name == "" {
+			name = filepath.Base(c.Filepath)
+		}
+		images = append(images, image{key: key, name: name, path: c.Filepath})
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	for _, v := range images {
+		id := idHash(v.key + "\x00" + "0")
+		if _, e = db.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,'','image') ON CONFLICT(id) DO UPDATE SET source=excluded.source`, id, v.key, v.name, v.path); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidates map[string][]string, progress func(string, int, int)) error {

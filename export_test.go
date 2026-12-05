@@ -32,6 +32,30 @@ func fixture(t *testing.T) *chatStore {
 	t.Cleanup(func() { s.db.Close() })
 	return s
 }
+func TestDisplayNameFromQuote(t *testing.T) {
+	// 真实姓名只出现在被引用消息的 atOpenIds 里，且外层是转义后的 JSON 字符串。
+	raw := `{"attachments":[{"extension":"{\"sourceMessageModel\":\"{\\\"content\\\":{\\\"atOpenIds\\\":{\\\"100000003\\\":\\\"王五(小五)\\\"}}}\"}"}]}`
+	names := displayNameMap([]item{{cid: "c", senderID: "100000003", raw: raw}})
+	if got := cleanDisplayName(names["100000003"]); got != "王五(小五)" {
+		t.Fatalf("atOpenIds 姓名映射错误: %q", got)
+	}
+	if got := cleanDisplayName("李四(李四)"); got != "李四" {
+		t.Fatalf("重复姓名未收拢: %q", got)
+	}
+}
+
+func TestDisplayNameFromSourceNick(t *testing.T) {
+	x := item{
+		cid:         "c",
+		senderID:    "1",
+		extension:   `{"sourceSenderId":"100000003"}`,
+		attachments: `["{\"type\":1200,\"extension\":{\"sourceNick\":\"王五(小五)\"}}"]`,
+	}
+	if got := displayNameMap([]item{x})["100000003"]; got != "王五(小五)" {
+		t.Fatalf("sourceNick 姓名映射错误: %q", got)
+	}
+}
+
 func TestReadItemsReactions(t *testing.T) {
 	s := fixture(t)
 	items, e := readItemsForUser(s, "", nil)

@@ -31,12 +31,16 @@ func readItems(s *chatStore) ([]item, error) {
 func readItemsProgress(s *chatStore, progress func(string, int, int)) ([]item, error) {
 	return readItemsForUser(s, "", progress)
 }
+
+// profileNameExpr 优先展示“姓名(昵称)”，只有一项时展示该项。
+const profileNameExpr = `CASE WHEN coalesce(u.realName,'')<>'' AND coalesce(u.nick,'')<>'' AND u.realName<>u.nick THEN u.realName||'('||u.nick||')' ELSE coalesce(nullif(u.realName,''),nullif(u.nick,''),'') END`
+
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	query := []string{}
 	for _, t := range s.tables {
 		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,content,attachments,extension,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, t))
 	}
-	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),coalesce(nullif(u.realName,''),nullif(u.nick,''),'') FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
+	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),` + profileNameExpr + ` FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
 	if e != nil {
 		return nil, e
 	}
@@ -65,7 +69,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		if x.title == "" {
 			x.title = x.cid
 		}
-		x.text = messageText(x.kind, x.raw)
+		x.text = messageText(x.kind, x.raw, x.extension)
 		if systemNotice(x.extension) || selfOnlyNotice(x.text, x.senderID, uid) {
 			x.notice = true
 			if md := noticeMarkdown(x.attachments); md != "" {
@@ -82,7 +86,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 	}
 	rows.Close()
 	profiles := map[string]string{}
-	profileRows, err := s.db.Query(`SELECT uid, coalesce(nullif(realName,''),nullif(nick,''),'') FROM tbuser_profile_v2`)
+	profileRows, err := s.db.Query(`SELECT uid, ` + profileNameExpr + ` FROM tbuser_profile_v2 u`)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +128,14 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			}
 		}
 	}
+	// 新版钉钉的资料表不再写 realName，真实姓名只出现在回复/引用的元数据与 @ 列表中。
+	if names := displayNameMap(out); len(names) > 0 {
+		for i := range out {
+			if name := names[out[i].senderID]; name != "" {
+				out[i].sender = cleanDisplayName(name)
+			}
+		}
+	}
 	if progress != nil {
 		progress("解析图片信息", 0, len(out))
 	}
@@ -155,6 +167,19 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			if e != nil {
 				return nil, e
 			}
+			if len(out[i].images) == 0 {
+				var c struct {
+					Filepath string `json:"filepath"`
+					Filename string `json:"filename"`
+				}
+				if json.Unmarshal([]byte(out[i].raw), &c) == nil && strings.TrimSpace(c.Filepath) != "" {
+					name := c.Filename
+					if name == "" {
+						name = filepath.Base(c.Filepath)
+					}
+					out[i].images = append(out[i].images, attachment{name: name, path: c.Filepath, image: true})
+				}
+			}
 		}
 	}
 	return out, nil
@@ -163,6 +188,125 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 type attachment struct {
 	name, path, remote string
 	image              bool
+}
+
+// displayNameMap 从回复/引用消息的 sourceNick、@ 元数据的 atOpenIds 中提取 UID → 显示名。
+// 新版钉钉的 tbuser_profile_v2.realName 持续为空，真实姓名只保留在这些消息元数据里。
+func displayNameMap(items []item) map[string]string {
+	names := map[string]string{}
+	for _, x := range items {
+		if strings.Contains(x.raw, "atOpenIds") {
+			var v any
+			if json.Unmarshal([]byte(x.raw), &v) == nil {
+				harvestNames(v, names, 0)
+			}
+		}
+		if !strings.Contains(x.attachments, "sourceNick") {
+			continue
+		}
+		var ext map[string]any
+		if json.Unmarshal([]byte(x.extension), &ext) != nil {
+			continue
+		}
+		uid := stringField(ext["sourceSenderId"])
+		if uid == "" {
+			continue
+		}
+		var raw []any
+		if json.Unmarshal([]byte(x.attachments), &raw) != nil {
+			continue
+		}
+		for _, v := range raw {
+			m := objectValue(v)
+			if m == nil {
+				continue
+			}
+			if e := objectValue(m["extension"]); e != nil {
+				if name := stringField(e["sourceNick"]); name != "" {
+					betterName(names, uid, name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+// harvestNames 递归解析消息 JSON（含被转义的字符串），收集 atOpenIds 中的 UID → 显示名。
+func harvestNames(v any, names map[string]string, depth int) {
+	if depth > 8 {
+		return
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		if m, ok := t["atOpenIds"].(map[string]any); ok {
+			for uid, nv := range m {
+				if name, ok := nv.(string); ok {
+					betterName(names, uid, name)
+				}
+			}
+		}
+		for _, c := range t {
+			harvestNames(c, names, depth+1)
+		}
+	case []any:
+		for _, c := range t {
+			harvestNames(c, names, depth+1)
+		}
+	case string:
+		s := strings.TrimSpace(t)
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+			var nv any
+			if json.Unmarshal([]byte(s), &nv) == nil {
+				harvestNames(nv, names, depth+1)
+			}
+		}
+	}
+}
+
+// betterName 优先保留带括号的“姓名(昵称)”形式，避免被只有昵称的记录覆盖。
+func betterName(names map[string]string, uid, name string) {
+	uid = strings.TrimSpace(uid)
+	name = strings.TrimSpace(name)
+	if uid == "" || name == "" {
+		return
+	}
+	if old := names[uid]; old == "" || (strings.Contains(name, "(") && !strings.Contains(old, "(")) {
+		names[uid] = name
+	}
+}
+
+// cleanDisplayName 把“姓名(姓名)”这种重复形式收拢成单个姓名。
+func cleanDisplayName(name string) string {
+	name = strings.TrimSpace(name)
+	if i := strings.Index(name, "("); i > 0 && strings.HasSuffix(name, ")") && name[:i] == name[i+1:len(name)-1] {
+		return name[:i]
+	}
+	return name
+}
+
+func stringField(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	case json.Number:
+		return t.String()
+	}
+	return ""
+}
+
+func objectValue(v any) map[string]any {
+	switch t := v.(type) {
+	case map[string]any:
+		return t
+	case string:
+		var m map[string]any
+		if json.Unmarshal([]byte(t), &m) == nil {
+			return m
+		}
+	}
+	return nil
 }
 
 // uidKey 把 JSON 数字 UID 转成精确的十进制字符串，避免科学计数法。

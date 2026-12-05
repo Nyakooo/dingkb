@@ -5,6 +5,8 @@
   let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, wasCompressing = false, compressActive = false;
   let switchTab = () => {};
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n };
+  const typingTarget = t => !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+  const keyHint = (key, cls) => el('kbd', cls || '', key);
   const fmt = v => { if (!v) return '—'; const d = new Date(v); return isNaN(d) ? v : d.toLocaleString('zh-CN', { hour12: false }) };
   function note(text, bad) {
     const n = $('#admin-msg'); if (!n) return;
@@ -33,7 +35,10 @@
     panel.replaceChildren();
     const box = el('div', 'admin-inner'), head = el('div', 'admin-head'), intro = el('div');
     intro.append(el('div', 'eyebrow', 'LOCAL CONTROL'), el('h1', 'admin-title', '管理'), el('p', 'admin-sub', '管理后台同步与本机配置，全部操作只在本机生效。'));
-    head.append(intro, Object.assign(el('div', 'admin-msg'), { id: 'admin-msg' }));
+    const side = el('div', 'admin-side'), escHint = el('div', 'admin-esc');
+    escHint.append(el('kbd', '', 'Esc'), el('span', '', '返回聊天'));
+    side.append(Object.assign(el('div', 'admin-msg'), { id: 'admin-msg' }), escHint);
+    head.append(intro, side);
 
     const resourceCard = el('article', 'card resource-card');
     const resHead = el('div', 'resource-head');
@@ -52,9 +57,10 @@
     const statusGrid = el('div', 'status-grid'); statusGrid.id = 'admin-status';
     const phases = el('div', 'phases'); phases.id = 'admin-phases';
     const actions = el('div', 'actions');
-    for (const [name, text, cls] of [['start', '启动后台', ''], ['stop', '停止后台', ''], ['sync', '立即同步', 'primary']]) {
+    for (const [name, text, cls, key] of [['start', '启动后台', '', 'S'], ['stop', '停止后台', '', 'T'], ['sync', '立即同步', 'primary', 'Y']]) {
       const b = el('button', 'btn' + (cls ? ' ' + cls : ''), text);
-      b.dataset.action = name; b.type = 'button';
+      b.dataset.action = name; b.type = 'button'; b.setAttribute('aria-keyshortcuts', key);
+      b.append(keyHint(key));
       b.addEventListener('click', () => act(name));
       const wrap = el('span', 'btn-wrap');
       wrap.append(b);
@@ -72,7 +78,8 @@
       field('同步间隔（分钟）', 'minutes', 'number', { min: '1', max: '1440' })
     );
     form.elements.version.disabled = true;
-    const save = el('button', 'btn primary', '保存设置'); save.type = 'submit';
+    const save = el('button', 'btn primary', '保存设置'); save.type = 'submit'; save.setAttribute('aria-keyshortcuts', 'Control+S');
+    save.append(keyHint('Ctrl S'));
     form.append(save);
     form.addEventListener('submit', async e => {
       e.preventDefault(); if (busy) return;
@@ -100,9 +107,10 @@
       resPanel.hidden = name !== 'resource';
       opsPanel.hidden = name !== 'ops';
     };
-    for (const [name, text] of [['resource', '资源占用'], ['ops', '后台管理']]) {
+    for (const [name, text, key] of [['resource', '资源占用', 'R'], ['ops', '后台管理', 'B']]) {
       const b = el('button', 'admin-tab', text);
-      b.type = 'button'; b.dataset.tab = name; b.setAttribute('role', 'tab');
+      b.type = 'button'; b.dataset.tab = name; b.setAttribute('role', 'tab'); b.setAttribute('aria-keyshortcuts', key);
+      b.append(keyHint(key, 'tab-key'));
       b.addEventListener('click', () => switchTab(name));
       tabs.append(b);
     }
@@ -413,6 +421,21 @@
   }
   btn.addEventListener('click', () => open ? closeAdmin() : openAdmin());
   document.addEventListener('keydown', e => { if (open && e.key === 'Escape') closeAdmin() });
+  document.addEventListener('keydown', e => {
+    if (!open) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
+      const form = $('#admin-form');
+      if (form) { e.preventDefault(); form.requestSubmit() }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || typingTarget(e.target)) return;
+    const k = e.key.toLowerCase();
+    if (k === 'r' || k === 'b') { e.preventDefault(); switchTab(k === 'r' ? 'resource' : 'ops'); return }
+    const action = { s: 'start', t: 'stop', y: 'sync' }[k];
+    if (!action) return;
+    const actionBtn = panel.querySelector('button[data-action="' + action + '"]');
+    if (actionBtn && !actionBtn.disabled) { e.preventDefault(); actionBtn.click() }
+  });
   document.addEventListener('click', e => { if (open && e.target.closest('.conversation')) closeAdmin() }, true);
   build();
   loadMetrics(false);

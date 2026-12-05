@@ -78,6 +78,18 @@ func TestMessageTextTemplates(t *testing.T) {
 	}
 }
 
+func TestMessageTextCardFallback(t *testing.T) {
+	if got := messageText(2950, `{"attachments":[{"extension":"{\"cardInstanceId\":\"1\"}"}]}`, `{"msgNotifyCategory":"work"}`); got != "[钉钉工作通知]" {
+		t.Fatalf("工作通知卡片文案错误: %q", got)
+	}
+	if got := messageText(2950, `{"attachments":[{"extension":"{\"cardInstanceId\":\"1\"}"}]}`, ``); got != "[卡片消息]" {
+		t.Fatalf("卡片消息文案错误: %q", got)
+	}
+	if got := messageText(2950, `{"attachments":[{"extension":"{\"LastMessageI18n\":\"{\\\"zh_CN\\\":\\\"[示例云文档] 需求池\\\"}\"}"}]}`); got != "[示例云文档] 需求池" {
+		t.Fatalf("文档卡片文案错误: %q", got)
+	}
+}
+
 func TestChatStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "chat.db")
 	db, e := sql.Open("sqlite", path)

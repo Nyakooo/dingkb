@@ -26,7 +26,7 @@ func TestSQLMessagesIncludesReactions(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	page, e := sqlMessages(db, "c", "", 10)
+	page, e := sqlMessages(db, "c", "", "", 10)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -220,7 +220,7 @@ func TestWebLocalAccessAndPagination(t *testing.T) {
 	seen := map[string]bool{}
 	cursor := ""
 	for {
-		page, e := sqlMessages(db, "c", cursor, 50)
+		page, e := sqlMessages(db, "c", cursor, "", 50)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -261,6 +261,43 @@ func TestSearchMessagesAndWildcards(t *testing.T) {
 		t.Fatal("不应匹配", e)
 	}
 }
+func TestSQLMessageSearchAndAround(t *testing.T) {
+	db, e := openStore(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	if _, e = db.Exec(`INSERT INTO conversations(id,name,kind) VALUES('c','项目组','群聊')`); e != nil {
+		t.Fatal(e)
+	}
+	for i := 1; i <= 5; i++ {
+		if _, e = db.Exec(`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES(?,?,?,?,?)`,
+			fmt.Sprintf("m%d", i), "c", "甲", i, fmt.Sprintf("第 %d 条 进度", i)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	page, e := sqlMessages(db, "c", "", "m3", 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(page.Messages) != 2 || page.Messages[0].Key != "m3" || page.Messages[1].Key != "m2" {
+		t.Fatalf("定位消息分页错误: %+v", page.Messages)
+	}
+	if page.Next == "" {
+		t.Fatal("定位消息后应能继续向上加载")
+	}
+	got, e := sqlSearchMessages(db, "c", "进度", 10)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(got) != 5 || got[0].Key != "m1" || got[4].Key != "m5" {
+		t.Fatalf("会话内搜索错误: %+v", got)
+	}
+	if got, e = sqlSearchMessages(db, "c", "", 10); e != nil || len(got) != 0 {
+		t.Fatalf("空关键词不应匹配: %v %v", got, e)
+	}
+}
+
 func TestFTSAvailability(t *testing.T) {
 	db, e := openStore(t.TempDir())
 	if e != nil {

@@ -89,6 +89,50 @@ func TestOpenStoreMigratesReactionsColumn(t *testing.T) {
 	}
 }
 
+func TestBackfillImageAssets(t *testing.T) {
+	root := t.TempDir()
+	db, e := openStore(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	source := filepath.Join(root, "source.png")
+	if e = os.WriteFile(source, []byte("png"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	raw := fmt.Sprintf(`{"filepath":%q,"filename":"截图.png"}`, source)
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c','群','群聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m','c','甲',1,'[图片]',2)`,
+	} {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e = db.Exec(`INSERT INTO message_source(message_key,raw_content,raw_attachments) VALUES('m',?,'')`, raw); e != nil {
+		t.Fatal(e)
+	}
+	if e = backfillImageAssets(db); e != nil {
+		t.Fatal(e)
+	}
+	var name, kind, rel string
+	if e = db.QueryRow(`SELECT name,kind,local_path FROM assets WHERE message_key='m'`).Scan(&name, &kind, &rel); e != nil {
+		t.Fatal("未补建图片资源", e)
+	}
+	if name != "截图.png" || kind != "image" {
+		t.Fatalf("图片资源字段错误: %s %s", name, kind)
+	}
+	if e = recoverMissingAssets(context.Background(), db, root, nil, nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = db.QueryRow(`SELECT local_path FROM assets WHERE message_key='m'`).Scan(&rel); e != nil || rel == "" {
+		t.Fatal("图片资源未落盘", e)
+	}
+	if b, e := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel))); e != nil || string(b) != "png" {
+		t.Fatal("图片资源内容不符", e)
+	}
+}
+
 func TestRecoverMissingFromLocalCache(t *testing.T) {
 	root := t.TempDir()
 	db, e := openStore(root)

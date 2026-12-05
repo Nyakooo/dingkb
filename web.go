@@ -40,6 +40,10 @@ type pageCursor struct {
 	Timestamp int64  `json:"t"`
 	Key       string `json:"k"`
 }
+type searchMatch struct {
+	Key       string `json:"key"`
+	Timestamp int64  `json:"timestamp"`
+}
 type messagePage struct {
 	Messages []storedMessage `json:"messages"`
 	Next     string          `json:"next"`
@@ -121,7 +125,43 @@ func previewText(s string) string {
 	}
 	return s
 }
-func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
+func sqlSearchMessages(db *sql.DB, id, q string, limit int) ([]searchMatch, error) {
+	out := []searchMatch{}
+	q = strings.TrimSpace(q)
+	if id == "" || q == "" {
+		return out, nil
+	}
+	if limit < 1 || limit > 1000 {
+		limit = 500
+	}
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	likeQuery := `SELECT key,timestamp FROM messages WHERE conversation_id=? AND body LIKE ? ESCAPE '\' ORDER BY timestamp,key LIMIT ?`
+	likeArgs := []any{id, pattern, limit}
+	query, args := likeQuery, likeArgs
+	if utf8.RuneCountInString(q) >= 3 {
+		query = `SELECT m.key,m.timestamp FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE m.conversation_id=? AND messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\' ORDER BY m.timestamp,m.key LIMIT ?`
+		args = []any{id, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern, limit}
+	}
+	rows, e := db.Query(query, args...)
+	if e != nil && len(args) > len(likeArgs) {
+		// 特殊字符可能导致 FTS 语法错误，回退到 LIKE。
+		rows, e = db.Query(likeQuery, likeArgs...)
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m searchMatch
+		if e = rows.Scan(&m.Key, &m.Timestamp); e != nil {
+			return nil, e
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, error) {
 	out := messagePage{Messages: []storedMessage{}}
 	if id == "" {
 		return out, fmt.Errorf("缺少会话 ID")
@@ -131,7 +171,15 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 	}
 	args := []any{id}
 	where := ""
-	if after != "" {
+	if around != "" {
+		var ts int64
+		var key string
+		if e := db.QueryRow(`SELECT timestamp,key FROM messages WHERE conversation_id=? AND key=?`, id, around).Scan(&ts, &key); e != nil {
+			return out, fmt.Errorf("未找到定位消息")
+		}
+		where = " AND (timestamp,key)<=(?,?)"
+		args = append(args, ts, key)
+	} else if after != "" {
 		b, e := base64.RawURLEncoding.DecodeString(after)
 		if e != nil {
 			return out, fmt.Errorf("无效游标")
@@ -235,13 +283,23 @@ func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 	})
 	mux.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		v, e := sqlMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("before"), limit)
+		v, e := sqlMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("before"), r.URL.Query().Get("around"), limit)
 		if e != nil {
 			http.Error(w, "读取消息失败", 400)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		items, e := sqlSearchMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("q"), limit)
+		if e != nil {
+			http.Error(w, "搜索消息失败", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]any{"matches": items, "total": len(items)})
 	})
 	mux.HandleFunc("/api/avatar", func(w http.ResponseWriter, r *http.Request) {
 		var p string

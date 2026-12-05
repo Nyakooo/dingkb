@@ -103,7 +103,7 @@ func (s *chatStore) conversations(limit, offset int, keyword string) ([]chatConv
 	}
 	return out, total, rows.Err()
 }
-func messageText(kind int, raw string) string {
+func messageText(kind int, raw string, rowExtensions ...string) string {
 	var data map[string]any
 	if json.Unmarshal([]byte(raw), &data) != nil {
 		return raw
@@ -119,6 +119,10 @@ func messageText(kind int, raw string) string {
 				json.Unmarshal([]byte(v), &ext)
 			}
 		}
+	}
+	meta := map[string]any{}
+	if len(rowExtensions) > 0 && rowExtensions[0] != "" {
+		json.Unmarshal([]byte(rowExtensions[0]), &meta)
 	}
 	switch kind {
 	case 1:
@@ -148,11 +152,22 @@ func messageText(kind int, raw string) string {
 		if s := localizedText(ext["LastMessageI18n"]); s != "" {
 			return s
 		}
-	}
-	for _, k := range []string{"markdown", "searchDesc", "desc", "title", "interactiveCardLastMessage"} {
-		if v := get(ext, k); v != "" {
-			return plainTemplateText(v)
+		if s := localizedText(meta["LastMessageI18n"]); s != "" {
+			return s
 		}
+	}
+	for _, k := range []string{"markdown", "searchDesc", "desc", "title", "interactiveCardLastMessage", "biz_custom_desc", "biz_custom_title"} {
+		for _, m := range []map[string]any{ext, meta} {
+			if v := get(m, k); v != "" {
+				return plainTemplateText(v)
+			}
+		}
+	}
+	if kind == 2900 || kind == 2950 {
+		if get(meta, "msgNotifyCategory") == "work" {
+			return "[钉钉工作通知]"
+		}
+		return "[卡片消息]"
 	}
 	return plainTemplateText(get(data, "text"))
 }
