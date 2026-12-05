@@ -66,7 +66,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			x.title = x.cid
 		}
 		x.text = messageText(x.kind, x.raw)
-		if systemNotice(x.extension) {
+		if systemNotice(x.extension) || selfOnlyNotice(x.text, x.senderID, uid) {
 			x.notice = true
 			if md := noticeMarkdown(x.attachments); md != "" {
 				x.text = plainTemplateText(md)

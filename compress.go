@@ -19,6 +19,47 @@ const (
 
 var pngSignature = []byte{137, 80, 78, 71, 13, 10, 26, 10}
 
+// pngOptimizeMarker 是写入已优化 PNG 的标记，便于重复压缩时快速跳过。
+var pngOptimizeMarker = []byte("DingKB\x00optimized")
+
+// hasPNGOptimizeMarker 快速扫描 PNG 块，判断文件是否已由本程序压缩过。
+func hasPNGOptimizeMarker(input []byte) bool {
+	if len(input) < 8 || !bytes.Equal(input[:8], pngSignature) {
+		return false
+	}
+	for offset := 8; offset+12 <= len(input); {
+		n := int64(binary.BigEndian.Uint32(input[offset:]))
+		if n < 0 || int64(offset)+12+n > int64(len(input)) {
+			return false
+		}
+		kind := string(input[offset+4 : offset+8])
+		if kind == "tEXt" && bytes.HasPrefix(input[offset+8:offset+8+int(n)], pngOptimizeMarker) {
+			return true
+		}
+		offset += 12 + int(n)
+		if kind == "IEND" {
+			break
+		}
+	}
+	return false
+}
+
+// pngOptimizeMarkerChunk 生成标记用的 tEXt 块。
+func pngOptimizeMarkerChunk() []byte {
+	var h [8]byte
+	binary.BigEndian.PutUint32(h[:4], uint32(len(pngOptimizeMarker)))
+	copy(h[4:], "tEXt")
+	c := crc32.NewIEEE()
+	c.Write(h[4:])
+	c.Write(pngOptimizeMarker)
+	var x [4]byte
+	binary.BigEndian.PutUint32(x[:], c.Sum32())
+	out := make([]byte, 0, len(h)+len(pngOptimizeMarker)+4)
+	out = append(out, h[:]...)
+	out = append(out, pngOptimizeMarker...)
+	return append(out, x[:]...)
+}
+
 var pngKnownChunks = map[string]bool{
 	"IHDR": true, "PLTE": true, "IDAT": true, "IEND": true,
 	"tEXt": true, "zTXt": true, "iTXt": true,
@@ -43,7 +84,7 @@ type pngLayout struct {
 }
 
 // Recompresses PNG's IDAT stream without changing any uncompressed bytes or
-// ancillary chunks. Animated PNG and malformed files are left untouched.
+// ancillary chunks, and appends a marker chunk so repeats can be skipped.
 func optimizePNGBytes(input []byte) ([]byte, bool) {
 	return optimizePNGBytesProgress(input, nil)
 }
@@ -144,6 +185,9 @@ func optimizePNGBytesProgress(input []byte, progress func(int)) ([]byte, bool) {
 	out.Write(pngSignature)
 	inserted := false
 	for _, c := range chunks {
+		if c.kind == "IEND" {
+			out.Write(pngOptimizeMarkerChunk())
+		}
 		if c.kind != "IDAT" {
 			out.Write(c.raw)
 			continue
@@ -172,11 +216,6 @@ func optimizePNGBytesProgress(input []byte, progress func(int)) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-func optimizePNGFile(path string) error {
-	_, _, e := optimizePNGFileStats(path)
-	return e
-}
-
 // optimizePNGFileStats 在无损压缩成功时返回节省的字节数与是否发生替换。
 func optimizePNGFileStats(path string) (int64, bool, error) {
 	return optimizePNGFileStatsProgress(path, nil)
@@ -200,6 +239,11 @@ func optimizePNGFileStatsProgress(path string, progress func(int)) (int64, bool,
 		return 0, false, e
 	}
 	if len(data) > maxPNGBytes {
+		p(100)
+		return 0, false, nil
+	}
+	// 已优化过的文件直接跳过，避免重复做无意义的解压与压缩。
+	if hasPNGOptimizeMarker(data) {
 		p(100)
 		return 0, false, nil
 	}

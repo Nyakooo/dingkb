@@ -196,7 +196,7 @@ func compressTable(ctx context.Context, db *sql.DB, root string, src compressSou
 					compressed.Add(1)
 					saved.Add(n)
 				}
-				if _, err := db.Exec(`UPDATE `+src.table+` SET opt_status=?,opt_saved=? WHERE `+src.key+`=?`, state, savedBytes, v.key); err != nil {
+				if _, err := db.Exec(`UPDATE `+src.table+` SET opt_status=?,opt_saved=CASE WHEN ?>0 THEN ? ELSE opt_saved END WHERE `+src.key+`=?`, state, savedBytes, savedBytes, v.key); err != nil {
 					fail(err)
 					return
 				}

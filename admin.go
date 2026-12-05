@@ -182,6 +182,8 @@ func adminAction(w http.ResponseWriter, r *http.Request) {
 			path += "?target=" + in.Target
 		}
 		err = callWorker(path)
+	case "compress_stop":
+		err = callWorker("compress/stop")
 	default:
 		http.Error(w, "未知操作", http.StatusBadRequest)
 		return

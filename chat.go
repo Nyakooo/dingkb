@@ -209,6 +209,14 @@ func systemNotice(extension string) bool {
 	return strings.Contains(t, "notify") || strings.Contains(t, "notice")
 }
 
+// selfOnlyNotice 判断是否为“仅你可见”的客户端提示（如文档权限变更）。
+func selfOnlyNotice(text, senderID, uid string) bool {
+	if !strings.Contains(text, "仅你可见") {
+		return false
+	}
+	return uid == "" || senderID == uid
+}
+
 // noticeMarkdown 从通知的 attachments 卡片里取出带链接的 markdown。
 func noticeMarkdown(attachments string) string {
 	var arr []json.RawMessage

@@ -262,6 +262,45 @@ func TestCompressProgressPerWorker(t *testing.T) {
 	}
 }
 
+// TestCompressResumeAfterCancel 校验停止后未处理的资源会在下一次压缩中继续处理。
+func TestCompressResumeAfterCancel(t *testing.T) {
+	root := t.TempDir()
+	db := prepareCompressAssets(t, root, 40)
+	defer db.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	_, e := compressAssets(ctx, db, root, "assets", func(_ string, completed, _ int, _ []workerProgress) {
+		if completed >= 3 {
+			once.Do(cancel)
+		}
+	})
+	if !errors.Is(e, context.Canceled) {
+		t.Fatalf("取消后应返回 context.Canceled，实际 %v", e)
+	}
+	var remaining int
+	if e = db.QueryRow(`SELECT count(*) FROM assets WHERE opt_status=''`).Scan(&remaining); e != nil {
+		t.Fatal(e)
+	}
+	if remaining == 0 {
+		t.Fatal("取消后应保留未处理的资源")
+	}
+	sum, e := compressAssets(context.Background(), db, root, "assets", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if sum.Total != remaining {
+		t.Fatalf("续压缩应从剩余 %d 张开始，实际 %d", remaining, sum.Total)
+	}
+	if e = db.QueryRow(`SELECT count(*) FROM assets WHERE opt_status=''`).Scan(&remaining); e != nil {
+		t.Fatal(e)
+	}
+	if remaining != 0 {
+		t.Fatalf("续压缩后仍有 %d 张未处理", remaining)
+	}
+}
+
 // TestCompressCanceled 校验压缩中途取消会停止剩余任务并返回取消错误。
 func TestCompressCanceled(t *testing.T) {
 	root := t.TempDir()

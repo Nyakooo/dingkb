@@ -222,6 +222,7 @@ func worker() error {
 	defer cancel()
 	requests := make(chan struct{}, 1)
 	compressRequests := make(chan string, 1)
+	var compressCancel context.CancelFunc
 	mux := http.NewServeMux()
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Header.Get("Authorization") != c.Token {
@@ -265,6 +266,16 @@ func worker() error {
 			w.WriteHeader(200)
 		}
 	})
+	mux.HandleFunc("/compress/stop", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			mu.Lock()
+			if compressCancel != nil {
+				compressCancel()
+			}
+			mu.Unlock()
+			w.WriteHeader(200)
+		}
+	})
 	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
 		if auth(w, r) {
 			stopOnce.Do(func() { close(done); cancel() })
@@ -290,7 +301,15 @@ func worker() error {
 				}
 			}
 		case target := <-compressRequests:
-			runCompression(ctx, c, &mu, &st, target)
+			cctx, ccancel := context.WithCancel(ctx)
+			mu.Lock()
+			compressCancel = ccancel
+			mu.Unlock()
+			runCompression(cctx, c, &mu, &st, target)
+			ccancel()
+			mu.Lock()
+			compressCancel = nil
+			mu.Unlock()
 			continue
 		}
 		mu.Lock()

@@ -23,6 +23,22 @@ func TestSystemNoticeMarkdown(t *testing.T) {
 	}
 }
 
+func TestSelfOnlyNotice(t *testing.T) {
+	text := "已为对方开通仅可查看权限，文档卡片上可修改（此消息仅你可见）"
+	if !selfOnlyNotice(text, "100000001", "100000001") {
+		t.Fatal("漏判仅自己可见的系统提示")
+	}
+	if selfOnlyNotice(text, "100000002", "100000001") {
+		t.Fatal("他人消息被误判为系统提示")
+	}
+	if selfOnlyNotice("普通聊天内容", "100000001", "100000001") {
+		t.Fatal("普通消息被误判为系统提示")
+	}
+	if !selfOnlyNotice(text, "100000001", "") {
+		t.Fatal("导出模式应识别仅自己可见提示")
+	}
+}
+
 func TestMessageTextTemplates(t *testing.T) {
 	marshal := func(v any) string {
 		b, e := json.Marshal(v)

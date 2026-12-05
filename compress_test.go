@@ -7,6 +7,8 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -168,6 +170,32 @@ func testImages() []struct {
 	}{
 		{"gray8", gray}, {"gray16", gray16}, {"rgba8", rgba},
 		{"rgba16", rgba16}, {"palette", palette},
+	}
+}
+
+func TestOptimizeMarkerSkipsRepeat(t *testing.T) {
+	im := image.NewNRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			im.SetNRGBA(x, y, color.NRGBA{uint8(x * 2), uint8(y * 3), uint8(x + y), 255})
+		}
+	}
+	path := filepath.Join(t.TempDir(), "a.png")
+	if e := os.WriteFile(path, encodePNG(t, im), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, ok, e := optimizePNGFileStats(path); e != nil || !ok {
+		t.Fatalf("首次压缩应产生收益: ok=%v err=%v", ok, e)
+	}
+	data, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !hasPNGOptimizeMarker(data) {
+		t.Fatal("压缩后应写入已优化标记")
+	}
+	if _, ok, e := optimizePNGFileStats(path); e != nil || ok {
+		t.Fatalf("重复压缩应快速跳过: ok=%v err=%v", ok, e)
 	}
 }
 

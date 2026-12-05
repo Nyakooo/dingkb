@@ -12,10 +12,25 @@
 .reaction-icon{flex:none;font-size:14px}
 .reaction-users{min-width:0;overflow-wrap:anywhere}
 .reaction-count{flex:none;color:#6b7c93}
-.notice{display:flex;justify-content:center;padding:4px 0}
-.notice-body{max-width:82%;text-align:center;color:#8b95a7;font-size:12px;line-height:1.9;overflow-wrap:anywhere}
-.notice-body a{color:#2f6feb;text-decoration:none}
+.notice{display:flex;justify-content:center;padding:6px 0 2px}
+.notice-body{max-width:82%;text-align:center;color:#98a3b5;font-size:12px;line-height:1.7;overflow-wrap:anywhere;padding:0 10px}
+.notice-body p{margin:0 0 .35em}
+.notice-body p:last-child{margin-bottom:0}
+.notice-body a{color:#5b7fd6;text-decoration:none}
 .notice-body a:hover{text-decoration:underline}
+.notice-hint .notice-body{max-width:min(82%,680px);background:#fff;border:1px solid #e7ebf2;border-radius:8px;padding:8px 16px;color:#667085;box-shadow:0 1px 2px #0f172a0a}
+.bubble img{cursor:zoom-in}
+.message .avatar.zoomable .avatar-img{cursor:zoom-in}
+.lightbox{position:fixed;inset:0;z-index:1000;background:#0f172acc;display:flex;align-items:center;justify-content:center;padding:36px;cursor:zoom-out}
+.lightbox[hidden]{display:none}
+.lightbox-inner{position:relative;display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;cursor:default}
+.lightbox img{max-width:min(92vw,1600px);max-height:88vh;border-radius:10px;box-shadow:0 24px 70px #0009;background:#fff}
+.lightbox-hint{display:none;color:#dbe4f0;font-size:13px}
+.lightbox.loading .lightbox-hint{display:block}
+.lightbox.loading img{display:none}
+.lightbox-close{position:absolute;top:-14px;right:-14px;width:34px;height:34px;border:0;border-radius:50%;background:#fff;color:#40506a;font-size:22px;line-height:1;cursor:pointer;box-shadow:0 4px 14px #0003}
+.lightbox-close:hover{background:#eef3fb}
+@media(max-width:700px){.lightbox{padding:14px}.lightbox-close{top:-10px;right:-6px}}
 /* 管理模块：与聊天页分离的本地控制面板。 */
 .main-footer[hidden]{display:none}
 .admin{flex:1;min-height:0;overflow:auto;padding:34px max(28px,calc((100% - 980px)/2));background:radial-gradient(ellipse at 80% 0%,#f2f6fd 0,transparent 42%),#f8fafd}
@@ -96,6 +111,9 @@
 .disk-row.total .disk-name,.disk-row.total .disk-size{color:#2b3a51}
 .compress-state{margin-top:14px}
 .compress-top{display:flex;justify-content:space-between;font-size:12.5px;color:#3f5f9e;margin-bottom:7px;font-weight:600}
+.compress-top-right{display:flex;align-items:center;gap:10px}
+.compress-stop{padding:2px 10px;font-size:12px;border-radius:7px;color:#b4534b;border-color:#f0d9d6;font-weight:500}
+.compress-stop:hover:not(:disabled){background:#fdf3f2;border-color:#e8c4c0}
 .compress-state .phase-bar{grid-column:auto;height:7px;margin:0}
 .compress-threads{display:flex;flex-direction:column;gap:6px;margin-top:2px}
 .compress-thread{display:grid;grid-template-columns:64px minmax(0,1fr) minmax(0,180px);gap:10px;align-items:center;font-size:11px;color:#7186a3}
@@ -110,6 +128,7 @@
 .thread-name small{font-size:10px;color:#a2adbd;font-variant-numeric:tabular-nums}
 .thread-file{min-width:0;text-align:right;color:#8b99ac;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .compress-done{font-size:12.5px;color:#3f8266}
+.compress-stopped{font-size:12.5px;color:#8a7a4f}
 .compress-error{font-size:12.5px;color:#b64b4b}
 @media(max-width:860px){.admin-grid{grid-template-columns:1fr}.admin{padding:24px 18px}.admin-head{flex-direction:column;align-items:flex-start}.admin-msg{text-align:left}.phases{height:240px}.disk-row{grid-template-columns:minmax(0,1fr) 72px 84px 48px}.disk-size{grid-column:auto}.disk-count{grid-column:auto}.disk-action{grid-column:auto}.disk-row.total .disk-name{grid-column:auto}}
 

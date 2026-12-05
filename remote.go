@@ -78,7 +78,6 @@ func downloadRemote(ctx context.Context, client *http.Client, raw, dest string) 
 	if e = f.Close(); e != nil {
 		return e
 	}
-	_ = optimizePNGFile(tmp)
 	return os.Rename(tmp, dest)
 }
 func downloadMissing(ctx context.Context, db *sql.DB, root string, progress func(string, int, int)) error {

@@ -240,10 +240,21 @@
       // 压缩期间只更新文本与数量，保留进度条元素，避免动画被重置。
       if (!compressActive) { box.replaceChildren(); compressActive = true }
       let top = box.querySelector('.compress-top');
-      if (!top) { top = el('div', 'compress-top'); box.append(top) }
+      if (!top) {
+        top = el('div', 'compress-top');
+        const right = el('span', 'compress-top-right');
+        const count = el('strong');
+        const stop = el('button', 'btn compress-stop', '停止压缩');
+        stop.type = 'button';
+        stop.addEventListener('click', () => act('compress_stop'));
+        right.append(count, stop);
+        top.append(el('span', 'compress-top-label'), right);
+        box.append(top);
+      }
       const total = Number(s.total) || 0, done = Number(s.completed) || 0;
       const pct = total ? Math.min(100, Math.round(done * 100 / total)) : 0;
-      top.replaceChildren(el('span', '', '正在压缩' + label), el('strong', '', total ? `${done}/${total} · ${pct}%` : '准备中…'));
+      top.querySelector('.compress-top-label').textContent = '正在压缩' + label;
+      top.querySelector('strong').textContent = total ? `${done}/${total} · ${pct}%` : '准备中…';
       const threads = Array.isArray(s.compress_workers) ? s.compress_workers : [];
       if (threads.length > 1) {
         let list = box.querySelector('.compress-threads');
@@ -317,6 +328,8 @@
         : `上次压缩（${label}）：没有需要处理的资源`));
     } else if (s.phase === '压缩失败') {
       box.append(el('div', 'compress-error', '最近一次压缩失败：' + (s.last_error || '未知错误')));
+    } else if (s.phase === '已停止') {
+      box.append(el('div', 'compress-stopped', `压缩已停止（${label}）：本次已处理 ${Number(s.completed) || 0}/${Number(s.total) || 0} 张，下次压缩会继续处理未完成的资源`));
     }
   }
   function renderPhases(s) {
@@ -370,7 +383,7 @@
     busy = true;
     renderStatus(Object.assign({}, adminStatusCache));
     const label = { assets: '原始资源', thumbnails: '缩略图', avatars: '头像' }[target] || '';
-    note(name === 'start' ? '正在启动后台…' : name === 'stop' ? '正在请求停止…' : name === 'compress' ? `已请求压缩${label || '资源'}…` : '已请求立即同步');
+    note(name === 'start' ? '正在启动后台…' : name === 'stop' ? '正在请求停止…' : name === 'compress' ? `已请求压缩${label || '资源'}…` : name === 'compress_stop' ? '正在停止压缩…' : '已请求立即同步');
     try {
       const body = { action: name };
       if (target) body.target = target;
