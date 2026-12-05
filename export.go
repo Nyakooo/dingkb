@@ -17,6 +17,7 @@ type item struct {
 	senderID                                        string
 	extension, reactions                            string
 	kind                                            int
+	notice                                          bool
 	timestamp                                       int64
 	conversationType                                int
 	mid                                             any
@@ -65,6 +66,12 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			x.title = x.cid
 		}
 		x.text = messageText(x.kind, x.raw)
+		if systemNotice(x.extension) {
+			x.notice = true
+			if md := noticeMarkdown(x.attachments); md != "" {
+				x.text = plainTemplateText(md)
+			}
+		}
 		out = append(out, x)
 		if progress != nil && len(out)%256 == 0 {
 			progress("扫描聊天记录", len(out), 0)

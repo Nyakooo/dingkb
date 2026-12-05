@@ -1,12 +1,9 @@
 package main
 
 import (
-	"crypto/rand"
-	"crypto/subtle"
 	"database/sql"
 	"embed"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -92,17 +89,19 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(reactions,'') FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(reactions,''),coalesce(notice,0) FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
 	for rows.Next() {
 		var m storedMessage
 		var reactions string
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions); e != nil {
+		var notice int
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice); e != nil {
 			rows.Close()
 			return out, e
 		}
+		m.Notice = notice != 0
 		if reactions != "" {
 			_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 		}
@@ -144,7 +143,7 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 	}
 	return out, nil
 }
-func webHandler(root *os.Root, db *sql.DB, token string) http.Handler {
+func webHandler(root *os.Root, db *sql.DB) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -167,17 +166,7 @@ func webHandler(root *os.Root, db *sql.DB, token string) http.Handler {
 			w.Write(b)
 		})
 	}
-	authorized := func(w http.ResponseWriter, r *http.Request) bool {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DingKB-Token")), []byte(token)) != 1 {
-			http.Error(w, "unauthorized", 401)
-			return false
-		}
-		return true
-	}
 	mux.HandleFunc("/api/conversations", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(w, r) {
-			return
-		}
 		v, e := sqlConversations(db, r.URL.Query().Get("q"))
 		if e != nil {
 			http.Error(w, "读取会话失败", 500)
@@ -187,9 +176,6 @@ func webHandler(root *os.Root, db *sql.DB, token string) http.Handler {
 		json.NewEncoder(w).Encode(v)
 	})
 	mux.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(w, r) {
-			return
-		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		v, e := sqlMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("before"), limit)
 		if e != nil {
@@ -200,9 +186,6 @@ func webHandler(root *os.Root, db *sql.DB, token string) http.Handler {
 		json.NewEncoder(w).Encode(v)
 	})
 	mux.HandleFunc("/api/asset", func(w http.ResponseWriter, r *http.Request) {
-		if !authorized(w, r) {
-			return
-		}
 		var p string
 		query := `SELECT local_path FROM assets WHERE id=?`
 		if r.URL.Query().Get("thumb") == "1" {
@@ -262,16 +245,11 @@ func runWeb() error {
 		return e
 	}
 	defer listener.Close()
-	var b [32]byte
-	if _, e = rand.Read(b[:]); e != nil {
-		return e
-	}
-	token := hex.EncodeToString(b[:])
-	url := "http://" + listener.Addr().String() + "/#" + token
+	url := "http://" + listener.Addr().String() + "/"
 	fmt.Println("本地聊天页面已启动，按 Ctrl+C 关闭。若浏览器未打开，请复制以下地址：")
 	fmt.Println(url)
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Start()
-	return http.Serve(listener, webHandler(root, db, token))
+	return http.Serve(listener, webHandler(root, db))
 }

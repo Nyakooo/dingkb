@@ -2,10 +2,65 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestSystemNoticeMarkdown(t *testing.T) {
+	md := "张三 在群知识库中更新了文档 [示例需求文档](https://alidocs.dingtalk.com/i/nodes/abc)"
+	inner, _ := json.Marshal(map[string]any{"type": 1204, "extension": map[string]any{"markdown": md}})
+	att, _ := json.Marshal([]any{string(inner)})
+	if !systemNotice(`{"BIType":"wiki_feeds_notify"}`) {
+		t.Fatal("未识别为系统通知")
+	}
+	if systemNotice(`{"BIType":"text"}`) {
+		t.Fatal("普通消息被误判为系统通知")
+	}
+	if got := noticeMarkdown(string(att)); got != md {
+		t.Fatalf("通知卡片解析错误: %q", got)
+	}
+}
+
+func TestMessageTextTemplates(t *testing.T) {
+	marshal := func(v any) string {
+		b, e := json.Marshal(v)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(b)
+	}
+	ext := func(m map[string]any) string {
+		return marshal(map[string]any{"attachments": []any{map[string]any{"extension": m}}})
+	}
+	extString := func(m map[string]any) string {
+		return marshal(map[string]any{"attachments": []any{map[string]any{"extension": marshal(m)}}})
+	}
+	cases := []struct {
+		name string
+		kind int
+		raw  string
+		want string
+	}{
+		{"模板通知", 2950, extString(map[string]any{"LastMessageI18n": marshal(map[string]string{"zh_CN": "审批通过", "en_US": "Approved"})}), "审批通过"},
+		{"模板换行", 2950, extString(map[string]any{"LastMessageI18n": marshal(map[string]string{"zh_CN": "第一行<br>第二行<br/>第三行"})}), "第一行\n第二行\n第三行"},
+		{"富文本换行", 1200, ext(map[string]any{"markdown": "**标题**<br>正文<br/>尾行"}), "**标题**\n正文\n尾行"},
+		{"日程卡片", 2900, ext(map[string]any{"LastMessageI18n": map[string]any{"en_US": "[Calendar]"}}), "[Calendar]"},
+		{"文件", 500, ext(map[string]any{"f_name": "报告.zip"}), "[文件] 报告.zip"},
+		{"文件夹", 503, ext(map[string]any{"f_name": "资料"}), "[文件夹] 资料"},
+		{"名片", 600, ext(map[string]any{"name": "李四"}), "[名片] 李四"},
+		{"DING", 1600, ext(map[string]any{"dingContent": "风险预警"}), "[DING] 风险预警"},
+		{"视频", 202, ext(map[string]any{"duration": "41", "fileType": "mp4"}), "[视频] 41秒"},
+		{"普通文本", 1, marshal(map[string]any{"text": "你好"}), "你好"},
+		{"标题回退", 9999, ext(map[string]any{"title": "标题"}), "标题"},
+	}
+	for _, c := range cases {
+		if got := messageText(c.kind, c.raw); got != c.want {
+			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+}
 
 func TestChatStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "chat.db")

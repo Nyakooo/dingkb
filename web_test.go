@@ -53,22 +53,18 @@ func TestWebLocalAccessAndPagination(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer root.Close()
-	h := webHandler(root, db, "token")
-	request := func(target, token, host string) *httptest.ResponseRecorder {
+	h := webHandler(root, db)
+	request := func(target, host string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", target, nil)
 		r.Host = host
-		r.Header.Set("X-DingKB-Token", token)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
-	if w := request("http://127.0.0.1:123/api/conversations", "", "127.0.0.1:123"); w.Code != 401 {
+	if w := request("http://127.0.0.1:123/api/conversations", "evil:123"); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if w := request("http://127.0.0.1:123/api/conversations", "token", "evil:123"); w.Code != 403 {
-		t.Fatal(w.Code)
-	}
-	if w := request("http://127.0.0.1:123/api/asset?id=../../dingkb.db", "token", "127.0.0.1:123"); w.Code != 404 {
+	if w := request("http://127.0.0.1:123/api/asset?id=../../dingkb.db", "127.0.0.1:123"); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
 	seen := map[string]bool{}

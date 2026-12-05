@@ -36,6 +36,7 @@ type storedMessage struct {
 	SenderID     string           `json:"sender_id"`
 	Timestamp    int64            `json:"timestamp"`
 	Body         string           `json:"body"`
+	Notice       bool             `json:"notice,omitempty"`
 	Reactions    []storedReaction `json:"reactions,omitempty"`
 	Assets       []storedAsset    `json:"assets"`
 }
@@ -50,7 +51,7 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`} {
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`} {
 		if _, e = db.Exec(q); e != nil {
 			db.Close()
 			return nil, e
@@ -65,6 +66,10 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	if e = ensureColumn(db, "messages", "reactions", `reactions TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "messages", "notice", `notice INTEGER NOT NULL DEFAULT 0`); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -212,6 +217,11 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 		progress("扫描本机资源缓存", 0, 0)
 	}
 	candidates := cacheCandidates(c.DataDir)
+	known, e := loadStoredMessageStates(db)
+	if e != nil {
+		return 0, e
+	}
+	items = pendingItems(items, known)
 	count := 0
 	if progress != nil {
 		progress("写入 SQLite", 0, len(items))
@@ -237,11 +247,8 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			if e = addConversation(tx, x.cid, x.title, kind, x.timestamp); e != nil {
 				break
 			}
-			body := x.text
-			if body == "" {
-				body = fmt.Sprintf("[未识别消息类型 %d]", x.kind)
-			}
-			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions) VALUES(?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions)
+			body := itemBody(x)
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice) VALUES(?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice)
 			if err != nil {
 				e = err
 				break
@@ -249,7 +256,11 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			n, _ := res.RowsAffected()
 			batchCount += int(n)
 			if n == 0 {
-				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.key); e != nil {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.key); e != nil {
+					break
+				}
+				// 正文变化时才更新，避免无谓的 FTS 重建。
+				if _, e = tx.Exec(`UPDATE messages SET body=? WHERE key=? AND body<>?`, body, x.key, body); e != nil {
 					break
 				}
 			}
@@ -327,6 +338,52 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 		return count, e
 	}
 	return count, nil
+}
+
+// loadStoredMessageStates 返回本地消息的正文、表情与通知标记快照。
+type storedMessageState struct {
+	body      string
+	reactions string
+	notice    bool
+}
+
+func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) {
+	rows, e := db.Query(`SELECT key, body, reactions, notice FROM messages`)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := map[string]storedMessageState{}
+	for rows.Next() {
+		var k string
+		var st storedMessageState
+		var notice int
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice); e != nil {
+			return nil, e
+		}
+		st.notice = notice != 0
+		out[k] = st
+	}
+	return out, rows.Err()
+}
+
+// pendingItems 只保留新增、正文、表情或通知标记发生变化的消息。
+func pendingItems(items []item, known map[string]storedMessageState) []item {
+	out := make([]item, 0, len(items))
+	for _, x := range items {
+		old, ok := known[x.key]
+		if !ok || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func itemBody(x item) string {
+	if x.text == "" {
+		return fmt.Sprintf("[未识别消息类型 %d]", x.kind)
+	}
+	return x.text
 }
 
 func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidates map[string][]string, progress func(string, int, int)) error {

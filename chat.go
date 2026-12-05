@@ -11,6 +11,7 @@ import (
 
 	"path/filepath"
 
+	"regexp"
 	"strings"
 	"time"
 
@@ -108,19 +109,6 @@ func messageText(kind int, raw string) string {
 		return raw
 	}
 	get := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
-	switch kind {
-	case 2:
-		return "[图片]"
-	case 300:
-		return "[语音]"
-	case 501:
-		return "[文件]"
-	case 1101:
-		return "[通话记录]"
-	}
-	if kind == 1 {
-		return get(data, "text")
-	}
 	ext := map[string]any{}
 	if a, ok := data["attachments"].([]any); ok && len(a) > 0 {
 		if x, ok := a[0].(map[string]any); ok {
@@ -132,12 +120,139 @@ func messageText(kind int, raw string) string {
 			}
 		}
 	}
-	for _, k := range []string{"markdown", "searchDesc", "desc", "title", "interactiveCardLastMessage"} {
-		if v := get(ext, k); v != "" {
-			return v
+	switch kind {
+	case 1:
+		return get(data, "text")
+	case 2:
+		return "[图片]"
+	case 202:
+		if d := get(ext, "duration"); d != "" && d != "0" {
+			return "[视频] " + d + "秒"
+		}
+		return "[视频]"
+	case 300:
+		return "[语音]"
+	case 500:
+		return namedAttachment(ext, "f_name", "[文件]")
+	case 501:
+		return "[文件]"
+	case 503:
+		return namedAttachment(ext, "f_name", "[文件夹]")
+	case 600:
+		return namedAttachment(ext, "name", "[名片]")
+	case 1101:
+		return "[通话记录]"
+	case 1600:
+		return namedAttachment(ext, "dingContent", "[DING]")
+	case 2900, 2950:
+		if s := localizedText(ext["LastMessageI18n"]); s != "" {
+			return s
 		}
 	}
-	return get(data, "text")
+	for _, k := range []string{"markdown", "searchDesc", "desc", "title", "interactiveCardLastMessage"} {
+		if v := get(ext, k); v != "" {
+			return plainTemplateText(v)
+		}
+	}
+	return plainTemplateText(get(data, "text"))
+}
+
+func namedAttachment(ext map[string]any, key, label string) string {
+	if v, _ := ext[key].(string); strings.TrimSpace(v) != "" {
+		return label + " " + v
+	}
+	return label
+}
+
+// localizedText 从钉钉的 I18n 字段里按中文优先顺序取一条可读文本。
+func localizedText(v any) string {
+	var m map[string]any
+	switch x := v.(type) {
+	case string:
+		if json.Unmarshal([]byte(x), &m) != nil {
+			return ""
+		}
+	case map[string]any:
+		m = x
+	default:
+		return ""
+	}
+	for _, k := range []string{"zh_CN", "zh_TW", "zh_HK", "en_US", "ja_JP", "th_TH", "vi_VN"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return plainTemplateText(s)
+		}
+	}
+	for _, v := range m {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return plainTemplateText(s)
+		}
+	}
+	return ""
+}
+
+var htmlBreak = regexp.MustCompile(`(?i)<br\s*/?>`)
+
+// plainTemplateText 把模板通知里的 HTML 换行还原成普通换行。
+func plainTemplateText(s string) string {
+	return strings.TrimSpace(htmlBreak.ReplaceAllString(s, "\n"))
+}
+
+// systemNotice 判断消息是否为钉钉的群系统通知（如知识库文档更新）。
+func systemNotice(extension string) bool {
+	var m struct {
+		BIType string `json:"BIType"`
+	}
+	if json.Unmarshal([]byte(extension), &m) != nil {
+		return false
+	}
+	t := strings.ToLower(m.BIType)
+	return strings.Contains(t, "notify") || strings.Contains(t, "notice")
+}
+
+// noticeMarkdown 从通知的 attachments 卡片里取出带链接的 markdown。
+func noticeMarkdown(attachments string) string {
+	var arr []json.RawMessage
+	if json.Unmarshal([]byte(attachments), &arr) != nil {
+		return ""
+	}
+	for _, raw := range arr {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			if md := markdownInAttachment(s); md != "" {
+				return md
+			}
+			continue
+		}
+		var a struct {
+			Extension json.RawMessage `json:"extension"`
+		}
+		if json.Unmarshal(raw, &a) == nil {
+			if md := markdownInExtension(a.Extension); md != "" {
+				return md
+			}
+		}
+	}
+	return ""
+}
+
+func markdownInAttachment(s string) string {
+	var a struct {
+		Extension json.RawMessage `json:"extension"`
+	}
+	if json.Unmarshal([]byte(s), &a) != nil {
+		return ""
+	}
+	return markdownInExtension(a.Extension)
+}
+
+func markdownInExtension(raw json.RawMessage) string {
+	var ext struct {
+		Markdown string `json:"markdown"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &ext) != nil {
+		return ""
+	}
+	return ext.Markdown
 }
 func (s *chatStore) messages(cid, keyword string, limit, offset int, since, until int64) ([]chatMessage, int, error) {
 	parts := make([]string, 0, len(s.tables))

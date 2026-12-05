@@ -12,3 +12,7 @@
 .reaction-icon{flex:none;font-size:14px}
 .reaction-users{min-width:0;overflow-wrap:anywhere}
 .reaction-count{flex:none;color:#6b7c93}
+.notice{display:flex;justify-content:center;padding:4px 0}
+.notice-body{max-width:82%;text-align:center;color:#8b95a7;font-size:12px;line-height:1.9;overflow-wrap:anywhere}
+.notice-body a{color:#2f6feb;text-decoration:none}
+.notice-body a:hover{text-decoration:underline}

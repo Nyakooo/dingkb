@@ -3,11 +3,64 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestPendingItemsSkipsUnchanged(t *testing.T) {
+	same := `[{"name":"OK","count":1}]`
+	known := map[string]storedMessageState{
+		"old":     {body: "旧消息"},
+		"same":    {body: "同一正文", reactions: same},
+		"changed": {body: "旧正文", reactions: same},
+		"notice":  {body: "系统通知"},
+	}
+	items := []item{
+		{key: "old", text: "旧消息"},
+		{key: "same", text: "同一正文", reactions: same},
+		{key: "changed", text: "新正文", reactions: same},
+		{key: "notice", text: "系统通知", notice: true},
+		{key: "new", text: "新消息"},
+	}
+	got := pendingItems(items, known)
+	keys := make([]string, 0, len(got))
+	for _, x := range got {
+		keys = append(keys, x.key)
+	}
+	if fmt.Sprint(keys) != "[changed notice new]" {
+		t.Fatalf("待写入消息不正确: %v", keys)
+	}
+}
+
+func TestLoadStoredMessageStates(t *testing.T) {
+	db, e := openStore(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	if _, e = db.Exec(`INSERT INTO conversations(id,name,kind) VALUES('c:1','测试','单聊')`); e != nil {
+		t.Fatal(e)
+	}
+	ms := []struct{ k, body, reactions string }{
+		{"a", "你好", ""},
+		{"b", "第一行\n第二行", `[{"name":"OK","count":1}]`},
+	}
+	for _, m := range ms {
+		if _, e = db.Exec(`INSERT INTO messages(key,conversation_id,sender,timestamp,body,reactions) VALUES(?,?,?,?,?,?)`, m.k, "c:1", "某人", 1, m.body, m.reactions); e != nil {
+			t.Fatal(e)
+		}
+	}
+	known, e := loadStoredMessageStates(db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(known) != 2 || known["a"].body != "你好" || known["b"].body != "第一行\n第二行" || known["b"].reactions == "" {
+		t.Fatalf("未知状态: %v", known)
+	}
+}
 
 func TestOpenStoreMigratesReactionsColumn(t *testing.T) {
 	root := t.TempDir()
