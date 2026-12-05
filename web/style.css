@@ -161,3 +161,8 @@ mark.hl{background:#ffe58a;color:inherit;border-radius:2px;padding:0 1px}
 .compress-error{font-size:12.5px;color:#b64b4b}
 @media(max-width:860px){.admin-grid{grid-template-columns:1fr}.admin{padding:24px 18px}.admin-head{flex-direction:column;align-items:flex-start}.admin-msg{text-align:left}.phases{height:240px}.disk-row{grid-template-columns:minmax(0,1fr) 72px 84px 48px}.disk-size{grid-column:auto}.disk-count{grid-column:auto}.disk-action{grid-column:auto}.disk-row.total .disk-name{grid-column:auto}}
 
+.md-table-wrap{max-width:100%;overflow-x:auto;margin:8px 0}.md-table-wrap table{border-collapse:collapse;white-space:nowrap}.md-table-wrap th,.md-table-wrap td{border:1px solid #dce2eb;padding:5px 10px;text-align:left}.md-table-wrap th{background:#f5f7fa;font-weight:600}
+.search{position:relative}
+.search-clear{border:0;background:transparent;color:#9aa7b9;cursor:pointer;font-size:15px;line-height:1;padding:2px 4px;flex:none}
+.search-clear:hover{color:#5b6b82}
+.search input:placeholder-shown ~ .search-clear{display:none}
