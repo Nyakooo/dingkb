@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -157,6 +158,18 @@ type attachment struct {
 	image              bool
 }
 
+// uidKey 把 JSON 数字 UID 转成精确的十进制字符串，避免科学计数法。
+func uidKey(v any) string {
+	switch x := v.(type) {
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	case json.Number:
+		return x.String()
+	default:
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
+}
+
 // reactionJSON 从钉钉消息 extension 中提取表情回应摘要。
 func reactionJSON(extension string, profiles map[string]string) string {
 	if extension == "" {
@@ -198,7 +211,7 @@ func reactionJSON(extension string, profiles map[string]string) string {
 		}
 		r := storedReaction{Name: e.Name, Count: e.Count, Type: e.Type}
 		for _, u := range e.Uids {
-			name := profiles[strings.TrimSpace(fmt.Sprint(u))]
+			name := profiles[uidKey(u)]
 			if name == "" {
 				continue
 			}
