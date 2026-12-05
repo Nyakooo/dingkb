@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +65,18 @@ func TestWebLocalAccessAndPagination(t *testing.T) {
 	}
 	if w := request("http://127.0.0.1:123/api/conversations", "evil:123"); w.Code != 403 {
 		t.Fatal(w.Code)
+	}
+	if e = os.MkdirAll(filepath.Join(dir, "avatars"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "avatars", "u.png"), []byte("png"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(`INSERT INTO avatars(uid,local_path) VALUES('u','avatars/u.png')`); e != nil {
+		t.Fatal(e)
+	}
+	if w := request("http://127.0.0.1:123/api/avatar?id=u", "127.0.0.1:123"); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "image/") {
+		t.Fatalf("头像接口异常: %d %s", w.Code, w.Header().Get("Content-Type"))
 	}
 	if w := request("http://127.0.0.1:123/api/asset?id=../../dingkb.db", "127.0.0.1:123"); w.Code != 404 {
 		t.Fatal(w.Code)

@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"strconv"
 	"strings"
@@ -21,6 +23,9 @@ import (
 
 //go:embed web/*
 var webFiles embed.FS
+
+// webPort 是网页服务默认端口；被占用时退回随机端口。
+const webPort = 52745
 
 type webConversation struct {
 	ID     string `json:"id"`
@@ -185,6 +190,27 @@ func webHandler(root *os.Root, db *sql.DB) http.Handler {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(v)
 	})
+	mux.HandleFunc("/api/avatar", func(w http.ResponseWriter, r *http.Request) {
+		var p string
+		if e := db.QueryRow(`SELECT local_path FROM avatars WHERE uid=?`, r.URL.Query().Get("id")).Scan(&p); e != nil || p == "" || !fs.ValidPath(p) || strings.ContainsAny(p, `\:`) {
+			http.NotFound(w, r)
+			return
+		}
+		f, e := root.Open(p)
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		info, e := f.Stat()
+		if e != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", mime.TypeByExtension(filepath.Ext(p)))
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	})
 	mux.HandleFunc("/api/asset", func(w http.ResponseWriter, r *http.Request) {
 		var p string
 		query := `SELECT local_path FROM assets WHERE id=?`
@@ -240,7 +266,11 @@ func runWeb() error {
 		return e
 	}
 	defer root.Close()
-	listener, e := net.Listen("tcp", "127.0.0.1:0")
+	listener, e := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", webPort))
+	if e != nil {
+		fmt.Printf("端口 %d 已被占用，改用随机端口。\n", webPort)
+		listener, e = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if e != nil {
 		return e
 	}

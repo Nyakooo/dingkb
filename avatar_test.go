@@ -1,0 +1,32 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestAvatarFileByMedia(t *testing.T) {
+	dir := t.TempDir()
+	avatarDir := filepath.Join(dir, "AvatarFiles")
+	if e := os.MkdirAll(avatarDir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	thumb := filepath.Join(avatarDir, "abc_60x60q90.jpg")
+	large := filepath.Join(avatarDir, "abc_640_640.jpg")
+	if e := os.WriteFile(thumb, make([]byte, 10), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(large, make([]byte, 100), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if got := avatarFileByMedia(dir, "@abc"); got != large {
+		t.Fatalf("未选中大图: %s", got)
+	}
+	if got := avatarFileByMedia(dir, ""); got != "" {
+		t.Fatalf("空 mediaId 不应命中: %s", got)
+	}
+	if got := avatarFileByMedia(dir, "missing"); got != "" {
+		t.Fatalf("不存在的 mediaId 不应命中: %s", got)
+	}
+}
