@@ -1,0 +1,142 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const maxRemoteAssetBytes int64 = 32 << 20
+
+func allowedRemote(raw string) (*url.URL, error) {
+	u, e := url.Parse(raw)
+	if e != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "down.dingtalk.com") || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return nil, errors.New("不支持的资源地址")
+	}
+	return u, nil
+}
+func downloadRemote(ctx context.Context, client *http.Client, raw, dest string) error {
+	u, e := allowedRemote(raw)
+	if e != nil {
+		return e
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if e != nil {
+		return e
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("资源服务未返回文件")
+	}
+	if resp.ContentLength > maxRemoteAssetBytes {
+		return errors.New("资源超过大小限制")
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		return errors.New("资源服务返回非文件内容")
+	}
+	reader := bufio.NewReader(resp.Body)
+	prefix, _ := reader.Peek(512)
+	sniff := http.DetectContentType(prefix)
+	if strings.Contains(sniff, "text/html") || strings.Contains(sniff, "application/json") {
+		return errors.New("资源服务返回非文件内容")
+	}
+	if e = os.MkdirAll(filepath.Dir(dest), 0700); e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(dest), ".download-*")
+	if e != nil {
+		return e
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	n, e := io.Copy(f, io.LimitReader(reader, maxRemoteAssetBytes+1))
+	if e != nil {
+		f.Close()
+		return e
+	}
+	if n > maxRemoteAssetBytes {
+		f.Close()
+		return errors.New("资源超过大小限制")
+	}
+	if e = f.Sync(); e != nil {
+		f.Close()
+		return e
+	}
+	if e = f.Close(); e != nil {
+		return e
+	}
+	_ = optimizePNGFile(tmp)
+	return os.Rename(tmp, dest)
+}
+func downloadMissing(ctx context.Context, db *sql.DB, root string) error {
+	rows, e := db.Query(`SELECT a.id,a.name,r.url FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.local_path='' AND r.last_attempt<? ORDER BY r.last_attempt LIMIT 8`, time.Now().Add(-6*time.Hour).Unix())
+	if e != nil {
+		return e
+	}
+	type remote struct{ id, name, url string }
+	var all []remote
+	for rows.Next() {
+		var r remote
+		if e = rows.Scan(&r.id, &r.name, &r.url); e != nil {
+			rows.Close()
+			return e
+		}
+		all = append(all, r)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		_, err := allowedRemote(req.URL.String())
+		return err
+	}}
+	for _, r := range all {
+		if e = ctx.Err(); e != nil {
+			return e
+		}
+		if _, e = db.Exec(`UPDATE asset_remote SET last_attempt=? WHERE asset_id=?`, time.Now().Unix(), r.id); e != nil {
+			return e
+		}
+		if _, e = allowedRemote(r.url); e != nil {
+			continue
+		}
+		ext := safeExtension(r.name)
+		rel := filepath.ToSlash(filepath.Join("attachments", r.id+ext))
+		if e = downloadRemote(ctx, client, r.url, filepath.Join(root, filepath.FromSlash(rel))); e != nil {
+			continue
+		}
+		if _, e = db.Exec(`UPDATE assets SET local_path=? WHERE id=? AND local_path=''`, rel, r.id); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func safeExtension(name string) string {
+	ext := filepath.Ext(name)
+	if len(ext) > 12 {
+		return ""
+	}
+	for _, r := range ext {
+		if !(r == '.' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return ""
+		}
+	}
+	return ext
+}

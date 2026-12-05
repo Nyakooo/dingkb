@@ -11,6 +11,8 @@ func main() {
 		err = tui()
 	} else {
 		switch os.Args[1] {
+		case "web":
+			err = runWeb()
 		case "start":
 			err = startWorker()
 		case "stop":
@@ -22,7 +24,7 @@ func main() {
 		case "_worker":
 			err = worker()
 		default:
-			err = fmt.Errorf("用法: dingkb [start|status|stop|sync]")
+			err = fmt.Errorf("用法: dingkb [start|status|stop|sync|web]")
 		}
 	}
 	if err != nil {

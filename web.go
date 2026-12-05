@@ -1,0 +1,273 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"database/sql"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+//go:embed web/*
+var webFiles embed.FS
+
+type webConversation struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Latest string `json:"latest"`
+	Count  int    `json:"count"`
+}
+type pageCursor struct {
+	Timestamp int64  `json:"t"`
+	Key       string `json:"k"`
+}
+type messagePage struct {
+	Messages []storedMessage `json:"messages"`
+	Next     string          `json:"next"`
+}
+
+func sqlConversations(db *sql.DB, q string) ([]webConversation, error) {
+	q = strings.TrimSpace(q)
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	query := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) FROM conversations c WHERE ?='' OR c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
+	args := []any{q, pattern, pattern}
+	if utf8.RuneCountInString(q) >= 3 {
+		query = `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) FROM conversations c WHERE c.name LIKE ? ESCAPE '\' OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
+		args = []any{pattern, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern}
+	}
+	rows, e := db.Query(query, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []webConversation{}
+	for rows.Next() {
+		var c webConversation
+		var ts int64
+		if e = rows.Scan(&c.ID, &c.Name, &c.Kind, &ts, &c.Count); e != nil {
+			return nil, e
+		}
+		if ts > 0 {
+			c.Latest = time.UnixMilli(ts).Local().Format("2006-01-02")
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
+	out := messagePage{Messages: []storedMessage{}}
+	if id == "" {
+		return out, fmt.Errorf("缺少会话 ID")
+	}
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	args := []any{id}
+	where := ""
+	if after != "" {
+		b, e := base64.RawURLEncoding.DecodeString(after)
+		if e != nil {
+			return out, fmt.Errorf("无效游标")
+		}
+		var c pageCursor
+		if e = json.Unmarshal(b, &c); e != nil || c.Key == "" {
+			return out, fmt.Errorf("无效游标")
+		}
+		where = " AND (timestamp,key)<(?,?)"
+		args = append(args, c.Timestamp, c.Key)
+	}
+	args = append(args, limit+1)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	if e != nil {
+		return out, e
+	}
+	for rows.Next() {
+		var m storedMessage
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body); e != nil {
+			rows.Close()
+			return out, e
+		}
+		m.Assets = []storedAsset{}
+		out.Messages = append(out.Messages, m)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return out, e
+	}
+	if len(out.Messages) > limit {
+		out.Messages = out.Messages[:limit]
+		last := out.Messages[len(out.Messages)-1]
+		b, _ := json.Marshal(pageCursor{last.Timestamp, last.Key})
+		out.Next = base64.RawURLEncoding.EncodeToString(b)
+	}
+	for i := range out.Messages {
+		a, e := db.Query(`SELECT id,name,local_path,kind FROM assets WHERE message_key=? ORDER BY id`, out.Messages[i].Key)
+		if e != nil {
+			return out, e
+		}
+		for a.Next() {
+			var v storedAsset
+			var kind string
+			if e = a.Scan(&v.ID, &v.Name, &v.Path, &kind); e != nil {
+				a.Close()
+				return out, e
+			}
+			v.Available = v.Path != ""
+			v.Image = kind == "image"
+			out.Messages[i].Assets = append(out.Messages[i].Assets, v)
+		}
+		e = a.Err()
+		a.Close()
+		if e != nil {
+			return out, e
+		}
+	}
+	return out, nil
+}
+func webHandler(root *os.Root, db *sql.DB, token string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		b, _ := webFiles.ReadFile("web/index.html")
+		w.Write(b)
+	})
+	for _, name := range []string{"app.js", "markdown.js", "style.css"} {
+		n := name
+		mux.HandleFunc("/"+n, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := webFiles.ReadFile("web/" + n)
+			if strings.HasSuffix(n, ".js") {
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			} else {
+				w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			}
+			w.Write(b)
+		})
+	}
+	authorized := func(w http.ResponseWriter, r *http.Request) bool {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DingKB-Token")), []byte(token)) != 1 {
+			http.Error(w, "unauthorized", 401)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/api/conversations", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(w, r) {
+			return
+		}
+		v, e := sqlConversations(db, r.URL.Query().Get("q"))
+		if e != nil {
+			http.Error(w, "读取会话失败", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("/api/messages", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(w, r) {
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		v, e := sqlMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("before"), limit)
+		if e != nil {
+			http.Error(w, "读取消息失败", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("/api/asset", func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(w, r) {
+			return
+		}
+		var p string
+		query := `SELECT local_path FROM assets WHERE id=?`
+		if r.URL.Query().Get("thumb") == "1" {
+			query = `SELECT coalesce((SELECT local_path FROM thumbnails WHERE asset_id=assets.id),local_path) FROM assets WHERE id=?`
+		}
+		if e := db.QueryRow(query, r.URL.Query().Get("id")).Scan(&p); e != nil || p == "" || !fs.ValidPath(p) || strings.ContainsAny(p, `\:`) {
+			http.NotFound(w, r)
+			return
+		}
+		f, e := root.Open(p)
+		if e != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		info, e := f.Stat()
+		if e != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Disposition", "attachment")
+		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, e := net.SplitHostPort(r.Host)
+		if e != nil || host != "127.0.0.1" {
+			http.Error(w, "invalid host", 403)
+			return
+		}
+		if r.Method != "GET" {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		mux.ServeHTTP(w, r)
+	})
+}
+func runWeb() error {
+	c, e := loadConfig()
+	if e != nil {
+		return e
+	}
+	db, e := openStore(c.Root)
+	if e != nil {
+		return e
+	}
+	defer db.Close()
+	root, e := os.OpenRoot(c.Root)
+	if e != nil {
+		return e
+	}
+	defer root.Close()
+	listener, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		return e
+	}
+	defer listener.Close()
+	var b [32]byte
+	if _, e = rand.Read(b[:]); e != nil {
+		return e
+	}
+	token := hex.EncodeToString(b[:])
+	url := "http://" + listener.Addr().String() + "/#" + token
+	fmt.Println("本地聊天页面已启动，按 Ctrl+C 关闭。若浏览器未打开，请复制以下地址：")
+	fmt.Println(url)
+	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Start()
+	return http.Serve(listener, webHandler(root, db, token))
+}

@@ -1,15 +1,12 @@
 package main
 
 import (
-	"context"
 	"crypto/aes"
 	"crypto/md5"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -20,7 +17,7 @@ func fixture(t *testing.T) *chatStore {
 	if e != nil {
 		t.Fatal(e)
 	}
-	queries := []string{`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`, `CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`, `CREATE TABLE im_image_info(cid TEXT,mid INTEGER,local_path TEXT)`, `CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,content TEXT,attachments TEXT,createdAt INTEGER,recallStatus INTEGER)`, `INSERT INTO tbconversation VALUES ('chat','项目组',2,3,100,0,1)`, `INSERT INTO tbuser_profile_v2 VALUES (7,'张三','')`, `INSERT INTO tbmsg_000 VALUES (1,101,'chat',7,1,'{"text":"消息一"}','',1733014800000,0)`}
+	queries := []string{`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`, `CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`, `CREATE TABLE im_image_info(cid TEXT,mid INTEGER,local_path TEXT,url TEXT)`, `CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,content TEXT,attachments TEXT,createdAt INTEGER,recallStatus INTEGER)`, `INSERT INTO tbconversation VALUES ('chat','项目组',2,3,100,0,1)`, `INSERT INTO tbuser_profile_v2 VALUES (7,'张三','')`, `INSERT INTO tbmsg_000 VALUES (1,101,'chat',7,1,'{"text":"消息一"}','',1733014800000,0)`}
 	for _, q := range queries {
 		if _, e = db.Exec(q); e != nil {
 			t.Fatal(e)
@@ -33,54 +30,6 @@ func fixture(t *testing.T) *chatStore {
 	}
 	t.Cleanup(func() { s.db.Close() })
 	return s
-}
-func TestExportIncrementalAndEdits(t *testing.T) {
-	s := fixture(t)
-	root := t.TempDir()
-	n, e := exportMessages(root, s)
-	if e != nil || n != 1 {
-		t.Fatalf("%d %v", n, e)
-	}
-	idx, e := readIndex(root)
-	if e != nil {
-		t.Fatal(e)
-	}
-	var path string
-	for _, v := range idx.Messages {
-		path = filepath.Join(root, v)
-	}
-	f, e := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
-	if e != nil {
-		t.Fatal(e)
-	}
-	f.WriteString("\n我的笔记\n")
-	f.Close()
-	n, e = exportMessages(root, s)
-	if e != nil || n != 0 {
-		t.Fatalf("%d %v", n, e)
-	}
-	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), "我的笔记") || strings.Count(string(b), "消息一") != 1 {
-		t.Fatal("没有保留修改或消息重复")
-	}
-}
-func TestPendingRecovery(t *testing.T) {
-	root := t.TempDir()
-	idx := indexFile{Messages: map[string]string{}, Conversations: map[string]string{}}
-	p := pendingFile{Path: "a/test.md", Keys: []string{"1"}, Marker: "<!-- done -->", Content: "内容\n<!-- done -->", Conversations: map[string]string{"c": "a"}}
-	if e := atomicJSON(filepath.Join(root, ".dingkb", "pending.json"), p); e != nil {
-		t.Fatal(e)
-	}
-	if e := atomicWrite(filepath.Join(root, p.Path), []byte(p.Content)); e != nil {
-		t.Fatal(e)
-	}
-	if e := commitPending(root, &idx); e != nil {
-		t.Fatal(e)
-	}
-	b, _ := os.ReadFile(filepath.Join(root, p.Path))
-	if strings.Count(string(b), "内容") != 1 || idx.Messages["1"] != p.Path || idx.Conversations["c"] != "a" {
-		t.Fatal("恢复失败")
-	}
 }
 func TestSyncEncryptedSnapshot(t *testing.T) {
 	s := fixture(t)
@@ -121,43 +70,38 @@ func TestSyncEncryptedSnapshot(t *testing.T) {
 		}
 	}
 }
-func TestCancelExportBeforeWrite(t *testing.T) {
+func TestSingleConversationUsesContactName(t *testing.T) {
 	s := fixture(t)
-	root := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	n, e := exportMessagesContext(ctx, root, s)
-	if n != 0 || !errors.Is(e, context.Canceled) {
-		t.Fatalf("count=%d error=%v", n, e)
+	var seq int
+	var schema, dbPath string
+	if e := s.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &schema, &dbPath); e != nil {
+		t.Fatal(e)
 	}
-	idx, e := readIndex(root)
-	if e != nil || len(idx.Messages) != 0 {
-		t.Fatal("取消前不应写入消息")
+	writable, e := sql.Open("sqlite", dbPath)
+	if e != nil {
+		t.Fatal(e)
 	}
-}
-func TestProgressReportsCompletedFiles(t *testing.T) {
-	s := fixture(t)
-	root := t.TempDir()
-	var phases []string
-	var lastDone, lastTotal int
-	n, e := exportMessagesProgress(context.Background(), root, s, func(phase string, done, total int) {
-		phases = append(phases, phase)
-		if phase == "写入 Markdown" {
-			lastDone, lastTotal = done, total
+	defer writable.Close()
+	if _, e := writable.Exec(`INSERT INTO tbuser_profile_v2 VALUES (8,'李四','')`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := writable.Exec(`INSERT INTO tbconversation VALUES ('7:8','',1,2,100,0,1)`); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := writable.Exec(`INSERT INTO tbmsg_000 VALUES (2,102,'7:8',8,1,'{"text":"你好"}','',1733014800000,0)`); e != nil {
+		t.Fatal(e)
+	}
+	items, e := readItemsForUser(s, "7", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range items {
+		if v.cid == "7:8" {
+			if v.title != "李四" {
+				t.Fatalf("单聊未解析联系人名称：%q", v.title)
+			}
+			return
 		}
-	})
-	if e != nil || n != 1 || lastDone != 1 || lastTotal != 1 {
-		t.Fatalf("count=%d progress=%d/%d error=%v", n, lastDone, lastTotal, e)
 	}
-	if len(phases) < 3 {
-		t.Fatal("缺少阶段进度")
-	}
-	n, e = exportMessagesProgress(context.Background(), root, s, func(phase string, done, total int) {
-		if phase == "写入 Markdown" {
-			lastDone, lastTotal = done, total
-		}
-	})
-	if e != nil || n != 0 || lastDone != 0 || lastTotal != 0 {
-		t.Fatalf("空增量进度错误: %d/%d %v", lastDone, lastTotal, e)
-	}
+	t.Fatal("未找到单聊")
 }

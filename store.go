@@ -1,0 +1,338 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type storedAsset struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Path      string `json:"-"`
+	Source    string `json:"-"`
+	Available bool   `json:"available"`
+	Image     bool   `json:"image"`
+}
+type storedMessage struct {
+	Key          string        `json:"key"`
+	Conversation string        `json:"conversation_id"`
+	Sender       string        `json:"sender"`
+	SenderID     string        `json:"sender_id"`
+	Timestamp    int64         `json:"timestamp"`
+	Body         string        `json:"body"`
+	Assets       []storedAsset `json:"assets"`
+}
+
+func openStore(root string) (*sql.DB, error) {
+	if e := os.MkdirAll(root, 0700); e != nil {
+		return nil, e
+	}
+	u := url.URL{Scheme: "file", Opaque: filepath.ToSlash(filepath.Join(root, "dingkb.db"))}
+	db, e := sql.Open("sqlite", u.String())
+	if e != nil {
+		return nil, e
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`} {
+		if _, e = db.Exec(q); e != nil {
+			db.Close()
+			return nil, e
+		}
+	}
+	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS thumbnails(asset_id TEXT PRIMARY KEY,local_path TEXT NOT NULL,FOREIGN KEY(asset_id) REFERENCES assets(id))`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS asset_remote(asset_id TEXT PRIMARY KEY,url TEXT NOT NULL,last_attempt INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(asset_id) REFERENCES assets(id))`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	tx, e := db.Begin()
+	if e != nil {
+		db.Close()
+		return nil, e
+	}
+	for _, q := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid', tokenize='trigram')`,
+		`CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid,body) VALUES(new.rowid,new.body); END`,
+		`CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts,rowid,body) VALUES('delete',old.rowid,old.body); END`,
+		`CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF body ON messages BEGIN INSERT INTO messages_fts(messages_fts,rowid,body) VALUES('delete',old.rowid,old.body); INSERT INTO messages_fts(rowid,body) VALUES(new.rowid,new.body); END`,
+	} {
+		if _, e = tx.Exec(q); e != nil {
+			tx.Rollback()
+			db.Close()
+			return nil, e
+		}
+	}
+	var marker string
+	e = tx.QueryRow(`SELECT value FROM metadata WHERE key='fts_initialized'`).Scan(&marker)
+	if e == sql.ErrNoRows {
+		if _, e = tx.Exec(`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); e == nil {
+			_, e = tx.Exec(`INSERT INTO metadata(key,value) VALUES('fts_initialized','1')`)
+		}
+	}
+	if e != nil {
+		tx.Rollback()
+		db.Close()
+		return nil, e
+	}
+	if e = tx.Commit(); e != nil {
+		db.Close()
+		return nil, e
+	}
+	return db, nil
+}
+func addConversation(tx *sql.Tx, id, name, kind string, ts int64) error {
+	_, e := tx.Exec(`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE name END,kind=excluded.kind,latest=max(latest,excluded.latest)`, id, name, kind, ts)
+	return e
+}
+func copyResource(src, dest string) error {
+	if !filepath.IsAbs(src) || strings.HasPrefix(src, `\\`) {
+		return errors.New("非本地资源")
+	}
+	in, e := os.Open(src)
+	if e != nil {
+		return e
+	}
+	defer in.Close()
+	info, e := in.Stat()
+	if e != nil {
+		return e
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("资源不是普通文件")
+	}
+	if e = os.MkdirAll(filepath.Dir(dest), 0700); e != nil {
+		return e
+	}
+	if _, e = os.Stat(dest); e == nil {
+		return nil
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	out, e := os.CreateTemp(filepath.Dir(dest), ".resource-*")
+	if e != nil {
+		return e
+	}
+	name := out.Name()
+	defer os.Remove(name)
+	if _, e = io.Copy(out, in); e != nil {
+		out.Close()
+		return e
+	}
+	if e = out.Sync(); e != nil {
+		out.Close()
+		return e
+	}
+	if e = out.Close(); e != nil {
+		return e
+	}
+	// Optimisation is optional; the original staged copy remains valid on failure.
+	_ = optimizePNGFile(name)
+	return os.Rename(name, dest)
+}
+func cacheCandidates(base string) map[string][]string {
+	found := map[string][]string{}
+	for _, name := range []string{"ImageFiles", "AudioFiles", "VideoFiles", "resource_cache"} {
+		root := filepath.Join(base, name)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, e error) error {
+			if e != nil {
+				return nil
+			}
+			if !d.IsDir() && d.Type().IsRegular() {
+				k := strings.ToLower(d.Name())
+				found[k] = append(found[k], p)
+			}
+			return nil
+		})
+	}
+	return found
+}
+func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(string, int, int)) (int, error) {
+	db, e := openStore(c.Root)
+	if e != nil {
+		return 0, e
+	}
+	defer db.Close()
+	if progress != nil {
+		progress("读取并解析聊天记录", 0, 0)
+	}
+	items, e := readItemsForUser(s, c.UID, progress)
+	if e != nil {
+		return 0, e
+	}
+	if progress != nil {
+		progress("扫描本机资源缓存", 0, 0)
+	}
+	candidates := cacheCandidates(c.DataDir)
+	count := 0
+	if progress != nil {
+		progress("写入 SQLite", 0, len(items))
+	}
+	for start := 0; start < len(items); start += 200 {
+		if e = ctx.Err(); e != nil {
+			return count, e
+		}
+		end := start + 200
+		if end > len(items) {
+			end = len(items)
+		}
+		tx, e := db.BeginTx(ctx, nil)
+		if e != nil {
+			return count, e
+		}
+		batchCount := 0
+		for _, x := range items[start:end] {
+			kind := "群聊"
+			if x.conversationType == 1 {
+				kind = "单聊"
+			}
+			if e = addConversation(tx, x.cid, x.title, kind, x.timestamp); e != nil {
+				break
+			}
+			body := x.text
+			if body == "" {
+				body = fmt.Sprintf("[未识别消息类型 %d]", x.kind)
+			}
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type) VALUES(?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind)
+			if err != nil {
+				e = err
+				break
+			}
+			n, _ := res.RowsAffected()
+			batchCount += int(n)
+			if n == 0 && x.senderID != "" {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=?,content_type=? WHERE key=? AND sender_id=''`, x.senderID, x.kind, x.key); e != nil {
+					break
+				}
+			}
+			if _, e = tx.Exec(`INSERT INTO message_source(message_key,raw_content,raw_attachments) VALUES(?,?,?) ON CONFLICT(message_key) DO UPDATE SET raw_content=excluded.raw_content,raw_attachments=excluded.raw_attachments`, x.key, x.raw, x.attachments); e != nil {
+				break
+			}
+			for i, a := range attachments(x) {
+				name := a.name
+				if name == "" {
+					name = "附件"
+				}
+				aid := idHash(x.key + "\x00" + fmt.Sprint(i))
+				source := a.path
+				if _, err := os.Stat(source); (source == "" || err != nil) && len(candidates[strings.ToLower(name)]) == 1 {
+					source = candidates[strings.ToLower(name)][0]
+				}
+				local := ""
+				if filepath.IsAbs(source) && !strings.HasPrefix(source, `\\`) {
+					if st, err := os.Stat(source); err == nil && st.Mode().IsRegular() {
+						ext := safeExtension(name)
+						local = filepath.ToSlash(filepath.Join("attachments", aid+ext))
+						if e = copyResource(source, filepath.Join(c.Root, filepath.FromSlash(local))); e != nil {
+							break
+						}
+					}
+				}
+				kind := "file"
+				ext := strings.ToLower(filepath.Ext(name))
+				if a.image || x.kind == 2 || strings.Contains("|.jpg|.jpeg|.png|.gif|.webp|.bmp|", "|"+ext+"|") {
+					kind = "image"
+				}
+				_, e = tx.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE assets.source END, local_path=CASE WHEN excluded.local_path<>'' THEN excluded.local_path ELSE assets.local_path END`, aid, x.key, name, source, local, kind)
+				if e != nil {
+					break
+				}
+				if a.remote != "" {
+					_, e = tx.Exec(`INSERT INTO asset_remote(asset_id,url) VALUES(?,?) ON CONFLICT(asset_id) DO UPDATE SET url=excluded.url`, aid, a.remote)
+					if e != nil {
+						break
+					}
+				}
+			}
+			if e != nil {
+				break
+			}
+		}
+		if e != nil {
+			tx.Rollback()
+			return count, e
+		}
+		if e = tx.Commit(); e != nil {
+			return count, e
+		}
+		count += batchCount
+		if progress != nil {
+			progress("写入 SQLite", end, len(items))
+		}
+	}
+	if progress != nil {
+		progress("检查缺失资源", 0, 0)
+	}
+	if e = recoverMissingAssets(ctx, db, c.Root, candidates); e != nil {
+		return count, e
+	}
+	if progress != nil {
+		progress("尝试补充远程资源", 0, 0)
+	}
+	if e = downloadMissing(ctx, db, c.Root); e != nil {
+		return count, e
+	}
+	if progress != nil {
+		progress("生成缩略图", 0, 0)
+	}
+	if e = generateThumbnails(ctx, db, c.Root); e != nil {
+		return count, e
+	}
+	return count, nil
+}
+
+func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidates map[string][]string) error {
+	rows, e := db.Query(`SELECT id,name,source FROM assets WHERE local_path=''`)
+	if e != nil {
+		return e
+	}
+	type missing struct{ id, name, source string }
+	var items []missing
+	for rows.Next() {
+		var v missing
+		if e = rows.Scan(&v.id, &v.name, &v.source); e != nil {
+			rows.Close()
+			return e
+		}
+		items = append(items, v)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	for _, v := range items {
+		if e = ctx.Err(); e != nil {
+			return e
+		}
+		source := v.source
+		if _, err := os.Stat(source); (source == "" || err != nil) && len(candidates[strings.ToLower(v.name)]) == 1 {
+			source = candidates[strings.ToLower(v.name)][0]
+		}
+		if !filepath.IsAbs(source) || strings.HasPrefix(source, `\\`) {
+			continue
+		}
+		st, err := os.Stat(source)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		rel := filepath.ToSlash(filepath.Join("attachments", v.id+safeExtension(v.name)))
+		if e = copyResource(source, filepath.Join(root, filepath.FromSlash(rel))); e != nil {
+			return e
+		}
+		if _, e = db.Exec(`UPDATE assets SET source=?,local_path=? WHERE id=?`, source, rel, v.id); e != nil {
+			return e
+		}
+	}
+	return nil
+}

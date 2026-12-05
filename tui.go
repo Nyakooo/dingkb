@@ -58,7 +58,7 @@ func formatProgress(s status) string {
 		}
 		return ""
 	}
-	if (s.Phase == "写入 Markdown" || s.Phase == "解析图片信息") && s.Total > 0 {
+	if (s.Phase == "写入 Markdown" || s.Phase == "写入 SQLite" || s.Phase == "导入已有聊天记录" || s.Phase == "解析图片信息") && s.Total > 0 {
 		pct := s.Completed * 100 / s.Total
 		if pct > 100 {
 			pct = 100
@@ -68,7 +68,7 @@ func formatProgress(s status) string {
 		}
 		filled := pct * 20 / 100
 		unit := "个文件"
-		if s.Phase == "解析图片信息" {
+		if s.Phase == "解析图片信息" || s.Phase == "写入 SQLite" {
 			unit = "条"
 		}
 		return fmt.Sprintf("%s [%s%s] %d%%  %d/%d %s", s.Phase, strings.Repeat("█", filled), strings.Repeat("░", 20-filled), pct, s.Completed, s.Total, unit)
@@ -78,6 +78,9 @@ func formatProgress(s status) string {
 	}
 	if s.Phase == "写入 Markdown" && s.Total == 0 {
 		return "写入 Markdown：没有需要更新的文件"
+	}
+	if s.Phase == "写入 SQLite" && s.Total == 0 {
+		return "写入 SQLite：没有需要处理的消息"
 	}
 	if s.Phase == "扫描聊天记录" {
 		return fmt.Sprintf("扫描聊天记录：已发现 %d 条（总量统计中）", s.Completed)

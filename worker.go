@@ -223,6 +223,7 @@ func worker() error {
 		mu.Lock()
 		st.Syncing = true
 		st.Phase, st.Completed, st.Total = "准备同步", 0, 0
+		st.Count, st.LastError, st.Next = 0, "", ""
 		mu.Unlock()
 		n, e := syncOnceProgress(ctx, c, func(phase string, completed, total int) {
 			mu.Lock()
@@ -274,5 +275,5 @@ func syncOnceProgress(ctx context.Context, c config, progress func(string, int, 
 		return 0, e
 	}
 	defer s.db.Close()
-	return exportMessagesProgress(ctx, c.Root, s, progress)
+	return syncSQLite(ctx, c, s, progress)
 }
