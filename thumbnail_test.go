@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -8,6 +10,68 @@ import (
 	"path/filepath"
 	"testing"
 )
+
+func TestGenerateThumbnailsConcurrent(t *testing.T) {
+	root := t.TempDir()
+	db, e := openStore(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c','群','群聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES('m','c','甲',1,'')`,
+	} {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	dir := filepath.Join(root, "attachments")
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	const total = 6
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("a%d", i)
+		im := image.NewRGBA(image.Rect(0, 0, 100+i*20, 80+i*10))
+		for y := 0; y < im.Bounds().Dy(); y++ {
+			for x := 0; x < im.Bounds().Dx(); x++ {
+				im.Set(x, y, color.RGBA{uint8(x), uint8(y), uint8(i * 30), 255})
+			}
+		}
+		f, err := os.Create(filepath.Join(dir, id+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = png.Encode(f, im); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+		if _, e = db.Exec(`INSERT INTO assets(id,message_key,name,local_path,kind) VALUES(?, 'm', ?, ?, 'image')`, id, id+".png", "attachments/"+id+".png"); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = generateThumbnails(context.Background(), db, root, nil); e != nil {
+		t.Fatal(e)
+	}
+	var count int
+	if e = db.QueryRow(`SELECT COUNT(*) FROM thumbnails`).Scan(&count); e != nil || count != total {
+		t.Fatalf("缩略图数量 %d: %v", count, e)
+	}
+	for i := 0; i < total; i++ {
+		p := filepath.Join(root, "thumbnails", fmt.Sprintf("a%d.png", i))
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := image.DecodeConfig(f)
+		f.Close()
+		if err != nil || cfg.Width != 100+i*20 || cfg.Height != 80+i*10 {
+			t.Fatalf("缩略图尺寸错误 %dx%d: %v", cfg.Width, cfg.Height, err)
+		}
+	}
+}
 
 func TestThumbnailResize(t *testing.T) {
 	d := t.TempDir()

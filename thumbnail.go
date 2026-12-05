@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 )
 
 func createThumbnail(src, dest string) error {
@@ -75,7 +76,7 @@ func createThumbnail(src, dest string) error {
 	}
 	return os.Rename(name, dest)
 }
-func generateThumbnails(ctx context.Context, db *sql.DB, root string) error {
+func generateThumbnails(ctx context.Context, db *sql.DB, root string, progress func(string, int, int)) error {
 	rows, e := db.Query(`SELECT a.id,a.local_path FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id WHERE a.kind='image' AND a.local_path<>'' AND t.asset_id IS NULL LIMIT 100`)
 	if e != nil {
 		return e
@@ -95,17 +96,25 @@ func generateThumbnails(ctx context.Context, db *sql.DB, root string) error {
 	if e != nil {
 		return e
 	}
-	for _, v := range all {
-		if e = ctx.Err(); e != nil {
-			return e
+	var done atomic.Int64
+	if progress != nil {
+		progress("生成缩略图", 0, len(all))
+	}
+	return forEachConcurrent(ctx, len(all), syncWorkers(), func(ctx context.Context, i int) error {
+		if progress != nil {
+			defer func() { progress("生成缩略图", int(done.Add(1)), len(all)) }()
+		}
+		v := all[i]
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		rel := filepath.ToSlash(filepath.Join("thumbnails", v.id+".png"))
-		if e = createThumbnail(filepath.Join(root, filepath.FromSlash(v.p)), filepath.Join(root, filepath.FromSlash(rel))); e != nil {
-			continue
+		if err := createThumbnail(filepath.Join(root, filepath.FromSlash(v.p)), filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			return nil
 		}
-		if _, e = db.Exec(`INSERT OR REPLACE INTO thumbnails(asset_id,local_path) VALUES(?,?)`, v.id, rel); e != nil {
-			return e
+		if _, err := db.Exec(`INSERT OR REPLACE INTO thumbnails(asset_id,local_path) VALUES(?,?)`, v.id, rel); err != nil {
+			return err
 		}
-	}
-	return nil
+		return nil
+	})
 }

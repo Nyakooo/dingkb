@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -80,7 +81,7 @@ func downloadRemote(ctx context.Context, client *http.Client, raw, dest string) 
 	_ = optimizePNGFile(tmp)
 	return os.Rename(tmp, dest)
 }
-func downloadMissing(ctx context.Context, db *sql.DB, root string) error {
+func downloadMissing(ctx context.Context, db *sql.DB, root string, progress func(string, int, int)) error {
 	rows, e := db.Query(`SELECT a.id,a.name,r.url FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.local_path='' AND r.last_attempt<? ORDER BY r.last_attempt LIMIT 8`, time.Now().Add(-6*time.Hour).Unix())
 	if e != nil {
 		return e
@@ -107,26 +108,34 @@ func downloadMissing(ctx context.Context, db *sql.DB, root string) error {
 		_, err := allowedRemote(req.URL.String())
 		return err
 	}}
-	for _, r := range all {
-		if e = ctx.Err(); e != nil {
-			return e
+	var done atomic.Int64
+	if progress != nil {
+		progress("尝试补充远程资源", 0, len(all))
+	}
+	return forEachConcurrent(ctx, len(all), syncWorkers(), func(ctx context.Context, i int) error {
+		if progress != nil {
+			defer func() { progress("尝试补充远程资源", int(done.Add(1)), len(all)) }()
 		}
-		if _, e = db.Exec(`UPDATE asset_remote SET last_attempt=? WHERE asset_id=?`, time.Now().Unix(), r.id); e != nil {
-			return e
+		r := all[i]
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if _, e = allowedRemote(r.url); e != nil {
-			continue
+		if _, err := db.Exec(`UPDATE asset_remote SET last_attempt=? WHERE asset_id=?`, time.Now().Unix(), r.id); err != nil {
+			return err
+		}
+		if _, err := allowedRemote(r.url); err != nil {
+			return nil
 		}
 		ext := safeExtension(r.name)
 		rel := filepath.ToSlash(filepath.Join("attachments", r.id+ext))
-		if e = downloadRemote(ctx, client, r.url, filepath.Join(root, filepath.FromSlash(rel))); e != nil {
-			continue
+		if err := downloadRemote(ctx, client, r.url, filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			return nil
 		}
-		if _, e = db.Exec(`UPDATE assets SET local_path=? WHERE id=? AND local_path=''`, rel, r.id); e != nil {
-			return e
+		if _, err := db.Exec(`UPDATE assets SET local_path=? WHERE id=? AND local_path=''`, rel, r.id); err != nil {
+			return err
 		}
-	}
-	return nil
+		return nil
+	})
 }
 func safeExtension(name string) string {
 	ext := filepath.Ext(name)

@@ -21,7 +21,7 @@ func TestRecoverMissingFromLocalCache(t *testing.T) {
 	}
 	source := filepath.Join(root, "source.pdf")
 	os.WriteFile(source, []byte("内容"), 0600)
-	if e = recoverMissingAssets(context.Background(), db, root, map[string][]string{"报告.pdf": {source}}); e != nil {
+	if e = recoverMissingAssets(context.Background(), db, root, map[string][]string{"报告.pdf": {source}}, nil); e != nil {
 		t.Fatal(e)
 	}
 	var rel string

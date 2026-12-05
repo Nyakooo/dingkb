@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 type storedAsset struct {
@@ -273,25 +274,25 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	if progress != nil {
 		progress("检查缺失资源", 0, 0)
 	}
-	if e = recoverMissingAssets(ctx, db, c.Root, candidates); e != nil {
+	if e = recoverMissingAssets(ctx, db, c.Root, candidates, progress); e != nil {
 		return count, e
 	}
 	if progress != nil {
 		progress("尝试补充远程资源", 0, 0)
 	}
-	if e = downloadMissing(ctx, db, c.Root); e != nil {
+	if e = downloadMissing(ctx, db, c.Root, progress); e != nil {
 		return count, e
 	}
 	if progress != nil {
 		progress("生成缩略图", 0, 0)
 	}
-	if e = generateThumbnails(ctx, db, c.Root); e != nil {
+	if e = generateThumbnails(ctx, db, c.Root, progress); e != nil {
 		return count, e
 	}
 	return count, nil
 }
 
-func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidates map[string][]string) error {
+func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidates map[string][]string, progress func(string, int, int)) error {
 	rows, e := db.Query(`SELECT id,name,source FROM assets WHERE local_path=''`)
 	if e != nil {
 		return e
@@ -311,28 +312,36 @@ func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidat
 	if e != nil {
 		return e
 	}
-	for _, v := range items {
-		if e = ctx.Err(); e != nil {
-			return e
+	var done atomic.Int64
+	if progress != nil {
+		progress("检查缺失资源", 0, len(items))
+	}
+	return forEachConcurrent(ctx, len(items), syncWorkers(), func(ctx context.Context, i int) error {
+		if progress != nil {
+			defer func() { progress("检查缺失资源", int(done.Add(1)), len(items)) }()
+		}
+		v := items[i]
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		source := v.source
 		if _, err := os.Stat(source); (source == "" || err != nil) && len(candidates[strings.ToLower(v.name)]) == 1 {
 			source = candidates[strings.ToLower(v.name)][0]
 		}
 		if !filepath.IsAbs(source) || strings.HasPrefix(source, `\\`) {
-			continue
+			return nil
 		}
 		st, err := os.Stat(source)
 		if err != nil || !st.Mode().IsRegular() {
-			continue
+			return nil
 		}
 		rel := filepath.ToSlash(filepath.Join("attachments", v.id+safeExtension(v.name)))
-		if e = copyResource(source, filepath.Join(root, filepath.FromSlash(rel))); e != nil {
-			return e
+		if err := copyResource(source, filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+			return err
 		}
-		if _, e = db.Exec(`UPDATE assets SET source=?,local_path=? WHERE id=?`, source, rel, v.id); e != nil {
-			return e
+		if _, err := db.Exec(`UPDATE assets SET source=?,local_path=? WHERE id=?`, source, rel, v.id); err != nil {
+			return err
 		}
-	}
-	return nil
+		return nil
+	})
 }
