@@ -36,6 +36,7 @@ type storedMessage struct {
 	SenderID     string           `json:"sender_id"`
 	Timestamp    int64            `json:"timestamp"`
 	Body         string           `json:"body"`
+	ContentType  int              `json:"content_type,omitempty"`
 	Notice       bool             `json:"notice,omitempty"`
 	Reactions    []storedReaction `json:"reactions,omitempty"`
 	Assets       []storedAsset    `json:"assets"`
@@ -51,7 +52,7 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
 		if _, e = db.Exec(q); e != nil {
 			db.Close()
 			return nil, e
@@ -70,6 +71,30 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	if e = ensureColumn(db, "messages", "notice", `notice INTEGER NOT NULL DEFAULT 0`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "assets", "opt_status", `opt_status TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "assets", "opt_saved", `opt_saved INTEGER NOT NULL DEFAULT 0`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "thumbnails", "opt_status", `opt_status TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "thumbnails", "opt_saved", `opt_saved INTEGER NOT NULL DEFAULT 0`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "avatars", "opt_status", `opt_status TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "avatars", "opt_saved", `opt_saved INTEGER NOT NULL DEFAULT 0`); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -179,8 +204,6 @@ func copyResource(src, dest string) error {
 	if e = out.Close(); e != nil {
 		return e
 	}
-	// Optimisation is optional; the original staged copy remains valid on failure.
-	_ = optimizePNGFile(name)
 	return os.Rename(name, dest)
 }
 func cacheCandidates(base string) map[string][]string {
@@ -212,6 +235,14 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	items, e := readItemsForUser(s, c.UID, progress)
 	if e != nil {
 		return 0, e
+	}
+	// 日历卡片消息本身只带 cardInstanceId，用本机日历库补全标题与时间。
+	if cal := loadCalendarEvents(c); cal != nil {
+		for i := range items {
+			if text, ok := cal.scheduleText(items[i].raw); ok {
+				items[i].text = text
+			}
+		}
 	}
 	if progress != nil {
 		progress("扫描本机资源缓存", 0, 0)

@@ -9,10 +9,25 @@ import (
 // maxSyncWorkers 限制同步阶段的并发数，避免同时占用过多连接与 CPU。
 const maxSyncWorkers = 4
 
+// maxCompressWorkers 限制批量压缩的并发数；压缩以 CPU 计算为主，可高于同步。
+const maxCompressWorkers = 8
+
 func syncWorkers() int {
 	n := runtime.GOMAXPROCS(0)
 	if n > maxSyncWorkers {
 		n = maxSyncWorkers
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// compressWorkers 返回批量压缩使用的 worker 数，按逻辑核心数并发压缩文件。
+func compressWorkers() int {
+	n := runtime.GOMAXPROCS(0)
+	if n > maxCompressWorkers {
+		n = maxCompressWorkers
 	}
 	if n < 1 {
 		n = 1

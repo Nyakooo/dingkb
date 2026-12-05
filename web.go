@@ -33,6 +33,7 @@ type webConversation struct {
 	Kind     string `json:"kind"`
 	Latest   string `json:"latest"`
 	Count    int    `json:"count"`
+	Preview  string `json:"preview,omitempty"`
 	AvatarID string `json:"avatar_id,omitempty"`
 }
 type pageCursor struct {
@@ -47,10 +48,10 @@ type messagePage struct {
 func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	q = strings.TrimSpace(q)
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	query := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) FROM conversations c WHERE ?='' OR c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
+	query := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1) WHERE ?='' OR c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
 	args := []any{q, pattern, pattern}
 	if utf8.RuneCountInString(q) >= 3 {
-		query = `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id) FROM conversations c WHERE c.name LIKE ? ESCAPE '\' OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
+		query = `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1) WHERE c.name LIKE ? ESCAPE '\' OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
 		args = []any{pattern, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern}
 	}
 	rows, e := db.Query(query, args...)
@@ -62,11 +63,19 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	for rows.Next() {
 		var c webConversation
 		var ts int64
-		if e = rows.Scan(&c.ID, &c.Name, &c.Kind, &ts, &c.Count); e != nil {
+		var sender, body string
+		var notice int
+		if e = rows.Scan(&c.ID, &c.Name, &c.Kind, &ts, &c.Count, &sender, &body, &notice); e != nil {
 			return nil, e
 		}
 		if ts > 0 {
-			c.Latest = time.UnixMilli(ts).Local().Format("2006-01-02")
+			c.Latest = time.UnixMilli(ts).Local().Format(time.RFC3339)
+		}
+		if body != "" {
+			if c.Kind == "群聊" && notice == 0 && sender != "" {
+				body = sender + ": " + body
+			}
+			c.Preview = previewText(body)
 		}
 		out = append(out, c)
 	}
@@ -103,6 +112,15 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	}
 	return out, nil
 }
+
+// previewText 把最后一条消息压成一行摘要，避免列表接口返回整段正文。
+func previewText(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 120 {
+		return string(r[:120]) + "…"
+	}
+	return s
+}
 func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 	out := messagePage{Messages: []storedMessage{}}
 	if id == "" {
@@ -126,7 +144,7 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(reactions,''),coalesce(notice,0) FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0) FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
@@ -134,7 +152,7 @@ func sqlMessages(db *sql.DB, id, after string, limit int) (messagePage, error) {
 		var m storedMessage
 		var reactions string
 		var notice int
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice); e != nil {
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice); e != nil {
 			rows.Close()
 			return out, e
 		}
@@ -191,13 +209,16 @@ func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 		b, _ := webFiles.ReadFile("web/index.html")
 		w.Write(b)
 	})
-	for _, name := range []string{"app.js", "admin.js", "markdown.js", "style.css"} {
+	for _, name := range []string{"app.js", "admin.js", "markdown.js", "style.css", "favicon.svg"} {
 		n := name
 		mux.HandleFunc("/"+n, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := webFiles.ReadFile("web/" + n)
-			if strings.HasSuffix(n, ".js") {
+			switch {
+			case strings.HasSuffix(n, ".js"):
 				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			} else {
+			case strings.HasSuffix(n, ".svg"):
+				w.Header().Set("Content-Type", "image/svg+xml")
+			default:
 				w.Header().Set("Content-Type", "text/css; charset=utf-8")
 			}
 			w.Write(b)
@@ -268,6 +289,7 @@ func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
 	mux.HandleFunc("/api/admin", adminGet)
+	mux.HandleFunc("/api/admin/metrics", adminMetricsHandler)
 	mux.HandleFunc("/api/admin/config", adminSave)
 	mux.HandleFunc("/api/admin/action", adminAction)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

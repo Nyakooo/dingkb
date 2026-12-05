@@ -75,7 +75,7 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 		if e := copyResource(src, filepath.Join(c.Root, filepath.FromSlash(rel))); e != nil {
 			return nil
 		}
-		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET local_path=excluded.local_path`, uid, rel)
+		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET opt_status=CASE WHEN local_path=excluded.local_path THEN opt_status ELSE '' END,local_path=excluded.local_path`, uid, rel)
 		return e
 	})
 	if e != nil {
@@ -147,7 +147,7 @@ func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, p
 		if e := copyResource(src, filepath.Join(c.Root, filepath.FromSlash(rel))); e != nil {
 			return nil
 		}
-		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET local_path=excluded.local_path`, key, rel)
+		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET opt_status=CASE WHEN local_path=excluded.local_path THEN opt_status ELSE '' END,local_path=excluded.local_path`, key, rel)
 		return e
 	})
 }

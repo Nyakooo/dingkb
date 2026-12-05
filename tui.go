@@ -96,7 +96,7 @@ func phaseUnit(name string) string {
 		return "个文件"
 	case "解析图片信息", "写入 SQLite", "扫描聊天记录":
 		return "条"
-	case "生成缩略图":
+	case "生成缩略图", "压缩资源":
 		return "张"
 	case "同步头像", "同步群头像":
 		return "个"

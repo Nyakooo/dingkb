@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -64,12 +65,52 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
+// detectAccount 自动识别钉钉账号目录、数据库版本与 UID；这些信息不允许手动修改。
+func detectAccount(c config) (config, string) {
+	dir := strings.TrimSpace(c.DataDir)
+	if _, e := os.Stat(filepath.Join(dir, "DBFiles", "dingtalk.db")); dir == "" || e != nil {
+		if dirs := discover(); len(dirs) == 1 {
+			dir = dirs[0]
+		} else if dir == "" {
+			return c, "未找到钉钉账号目录，请先登录钉钉客户端"
+		}
+	}
+	version := c.Version
+	if strings.HasSuffix(dir, "_v2") {
+		version = "2"
+	} else if strings.HasSuffix(dir, "_v3") {
+		version = "3"
+	}
+	uid := ""
+	if version == "2" {
+		uid = strings.TrimSuffix(filepath.Base(dir), "_v2")
+	} else {
+		uid = discoverUID(dir)
+		// 日志已被清理时沿用启动时自动识别的 UID，避免无法保存其他设置。
+		if uid == "" && len(c.UID) >= 9 && len(c.UID) <= 10 {
+			uid = c.UID
+		}
+	}
+	if uid == "" {
+		return c, "无法自动识别当前钉钉账号 UID"
+	}
+	c.DataDir, c.Version, c.UID = dir, version, uid
+	return c, ""
+}
+
 // adminGet 返回当前配置与后台状态。
 func adminGet(w http.ResponseWriter, r *http.Request) {
 	c, e := loadConfig()
 	if e != nil {
 		http.Error(w, "读取配置失败: "+e.Error(), http.StatusInternalServerError)
 		return
+	}
+	// 账号信息为空或目录已失效时自动重新识别，避免展示过期的值。
+	if _, e := os.Stat(filepath.Join(c.DataDir, "DBFiles", "dingtalk.db")); c.UID == "" || c.DataDir == "" || e != nil {
+		if detected, msg := detectAccount(c); msg == "" {
+			c = detected
+			_ = saveConfig(&c)
+		}
 	}
 	s, _ := getStatus()
 	writeJSON(w, adminSnapshot{Config: settingsFrom(c), Status: s})
@@ -81,16 +122,21 @@ func adminSave(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if msg := validateSettings(&in); msg != "" {
-		http.Error(w, msg, http.StatusBadRequest)
-		return
-	}
 	c, e := loadConfig()
 	if e != nil {
 		http.Error(w, "读取配置失败: "+e.Error(), http.StatusInternalServerError)
 		return
 	}
-	c.Root, c.DataDir, c.UID, c.Version, c.Minutes = in.Root, in.DataDir, in.UID, in.Version, in.Minutes
+	c, msg := detectAccount(c)
+	if msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
+	c.Root, c.Minutes = in.Root, in.Minutes
+	if msg = validateSettings(&adminSettings{Root: c.Root, DataDir: c.DataDir, UID: c.UID, Version: c.Version, Minutes: c.Minutes}); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
 	if e = saveConfig(&c); e != nil {
 		http.Error(w, "保存配置失败: "+e.Error(), http.StatusInternalServerError)
 		return
@@ -98,10 +144,22 @@ func adminSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, settingsFrom(c))
 }
 
-// adminAction 处理后台上线、停止和立即同步。
+// adminMetrics 返回系统 CPU/内存与静态资源磁盘占用。
+func adminMetricsHandler(w http.ResponseWriter, r *http.Request) {
+	c, e := loadConfig()
+	if e != nil {
+		http.Error(w, "读取配置失败: "+e.Error(), http.StatusInternalServerError)
+		return
+	}
+	refresh := r.URL.Query().Get("refresh") == "1"
+	writeJSON(w, adminMetrics{Process: currentProcessUsage(), Disk: currentDiskUsage(c.Root, refresh)})
+}
+
+// adminAction 处理后台上线、停止、立即同步和批量压缩。
 func adminAction(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Action string `json:"action"`
+		Target string `json:"target"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -114,6 +172,16 @@ func adminAction(w http.ResponseWriter, r *http.Request) {
 		err = callWorker("stop")
 	case "sync":
 		err = callWorker("sync")
+	case "compress":
+		path := "compress"
+		if in.Target != "" {
+			if !validCompressTarget(in.Target) {
+				http.Error(w, "未知压缩目标", http.StatusBadRequest)
+				return
+			}
+			path += "?target=" + in.Target
+		}
+		err = callWorker(path)
 	default:
 		http.Error(w, "未知操作", http.StatusBadRequest)
 		return

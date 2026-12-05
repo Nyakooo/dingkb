@@ -26,17 +26,32 @@ type phaseStatus struct {
 	DurationMs int64  `json:"duration_ms,omitempty"`
 }
 
+// workerProgress 记录单个压缩线程的累计完成数、当前文件压缩进度、文件名与大小。
+type workerProgress struct {
+	Completed int    `json:"completed"`
+	Percent   int    `json:"percent"`
+	File      string `json:"file,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+}
+
 type status struct {
-	Running     bool          `json:"running"`
-	Syncing     bool          `json:"syncing"`
-	LastSuccess string        `json:"last_success"`
-	LastError   string        `json:"last_error"`
-	Next        string        `json:"next"`
-	Count       int           `json:"count"`
-	Phase       string        `json:"phase,omitempty"`
-	Completed   int           `json:"completed"`
-	Total       int           `json:"total"`
-	Phases      []phaseStatus `json:"phases,omitempty"`
+	Running         bool             `json:"running"`
+	Syncing         bool             `json:"syncing"`
+	Compressing     bool             `json:"compressing"`
+	LastSuccess     string           `json:"last_success"`
+	LastError       string           `json:"last_error"`
+	Next            string           `json:"next"`
+	Count           int              `json:"count"`
+	Phase           string           `json:"phase,omitempty"`
+	Completed       int              `json:"completed"`
+	Total           int              `json:"total"`
+	CompressTotal   int              `json:"compress_total"`
+	Compressed      int              `json:"compressed"`
+	SavedBytes      int64            `json:"saved_bytes"`
+	TotalSaved      int64            `json:"total_saved,omitempty"`
+	CompressTarget  string           `json:"compress_target,omitempty"`
+	CompressWorkers []workerProgress `json:"compress_workers,omitempty"`
+	Phases          []phaseStatus    `json:"phases,omitempty"`
 }
 
 // phaseTracker 记录一次同步中各阶段的顺序、完成状态与耗时。
@@ -56,7 +71,10 @@ func (t *phaseTracker) update(name string, completed, total int) {
 		t.start = now
 	}
 	p := &t.phases[len(t.phases)-1]
-	p.Completed, p.Total = completed, total
+	if completed >= p.Completed {
+		p.Completed = completed
+	}
+	p.Total = total
 }
 
 func (t *phaseTracker) finish() {
@@ -196,12 +214,14 @@ func worker() error {
 		_ = json.Unmarshal(b, &st)
 		st.Running = true
 		st.Syncing = false
+		st.Compressing = false
 	}
 	done := make(chan struct{})
 	var stopOnce sync.Once
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	requests := make(chan struct{}, 1)
+	compressRequests := make(chan string, 1)
 	mux := http.NewServeMux()
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Header.Get("Authorization") != c.Token {
@@ -231,6 +251,20 @@ func worker() error {
 			w.WriteHeader(200)
 		}
 	})
+	mux.HandleFunc("/compress", func(w http.ResponseWriter, r *http.Request) {
+		if auth(w, r) {
+			target := r.URL.Query().Get("target")
+			if target != "" && !validCompressTarget(target) {
+				http.Error(w, "未知压缩目标", http.StatusBadRequest)
+				return
+			}
+			select {
+			case compressRequests <- target:
+			default:
+			}
+			w.WriteHeader(200)
+		}
+	})
 	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
 		if auth(w, r) {
 			stopOnce.Do(func() { close(done); cancel() })
@@ -255,9 +289,13 @@ func worker() error {
 				default:
 				}
 			}
+		case target := <-compressRequests:
+			runCompression(ctx, c, &mu, &st, target)
+			continue
 		}
 		mu.Lock()
 		st.Syncing = true
+		st.Compressing = false
 		st.Phase, st.Completed, st.Total = "准备同步", 0, 0
 		st.Count, st.LastError, st.Next = 0, "", ""
 		st.Phases = nil

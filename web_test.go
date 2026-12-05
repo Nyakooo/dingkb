@@ -71,7 +71,13 @@ func TestAdminEndpoints(t *testing.T) {
 	if e := os.MkdirAll(root, 0700); e != nil {
 		t.Fatal(e)
 	}
-	cfg := config{Root: root, DataDir: filepath.Join(dir, "dt"), UID: "1001", Version: "3", Minutes: 10, Token: "tok"}
+	cfg := config{Root: root, DataDir: filepath.Join(dir, "2002_v2"), UID: "1001", Version: "2", Minutes: 10, Token: "tok"}
+	if e := os.MkdirAll(filepath.Join(cfg.DataDir, "DBFiles"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(cfg.DataDir, "DBFiles", "dingtalk.db"), []byte("x"), 0600); e != nil {
+		t.Fatal(e)
+	}
 	if e := saveConfig(&cfg); e != nil {
 		t.Fatal(e)
 	}
@@ -100,6 +106,21 @@ func TestAdminEndpoints(t *testing.T) {
 	}
 	if view.Config.UID != "1001" || view.Status.Running {
 		t.Fatalf("管理信息错误: %+v", view)
+	}
+
+	mreq := httptest.NewRequest("GET", "http://127.0.0.1/api/admin/metrics", nil)
+	mreq.Host = "127.0.0.1:52745"
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, mreq)
+	if w.Code != 200 {
+		t.Fatalf("GET /api/admin/metrics = %d: %s", w.Code, w.Body.String())
+	}
+	var metrics adminMetrics
+	if e = json.Unmarshal(w.Body.Bytes(), &metrics); e != nil {
+		t.Fatal(e)
+	}
+	if metrics.Process.Count < 1 || metrics.Process.MemBytes <= 0 || metrics.Disk.Total < 0 {
+		t.Fatalf("指标数据异常: %+v", metrics)
 	}
 
 	noType := httptest.NewRequest("POST", "http://127.0.0.1/api/admin/config", strings.NewReader(`{}`))

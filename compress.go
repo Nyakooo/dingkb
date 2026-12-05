@@ -45,6 +45,16 @@ type pngLayout struct {
 // Recompresses PNG's IDAT stream without changing any uncompressed bytes or
 // ancillary chunks. Animated PNG and malformed files are left untouched.
 func optimizePNGBytes(input []byte) ([]byte, bool) {
+	return optimizePNGBytesProgress(input, nil)
+}
+
+// optimizePNGBytesProgress 与 optimizePNGBytes 相同，额外按阶段上报 0-100 的进度。
+func optimizePNGBytesProgress(input []byte, progress func(int)) ([]byte, bool) {
+	p := func(v int) {
+		if progress != nil {
+			progress(v)
+		}
+	}
 	if len(input) < 8 || len(input) > maxPNGBytes || !bytes.Equal(input[:8], pngSignature) {
 		return nil, false
 	}
@@ -106,18 +116,24 @@ func optimizePNGBytes(input []byte) ([]byte, bool) {
 	if !ok || len(original) != layout.height*(layout.rowBytes+1) {
 		return nil, false
 	}
+	p(15)
 
+	// 解压/压缩/自适应滤波三段均按处理字节数上报进度，保证进度与耗时成比例。
 	var best []byte
-	consider := func(raw []byte) {
-		c, ok := deflatePNG(raw)
+	consider := func(raw []byte, from, to int) {
+		c, ok := deflatePNGProgress(raw, func(q int) {
+			p(from + q*(to-from)/100)
+		})
 		if ok && (best == nil || len(c) < len(best)) {
 			best = c
 		}
 	}
-	consider(original)
+	consider(original, 15, 50)
 	if layout.interlace == 0 && len(original) <= maxAdaptivePNG {
 		if pixels, ok := unfilterPNG(original, layout); ok {
-			consider(filterPNGAdaptive(pixels, layout))
+			consider(filterPNGAdaptive(pixels, layout, func(q int) {
+				p(50 + q*10/100)
+			}), 60, 95)
 		}
 	}
 	if best == nil {
@@ -149,49 +165,70 @@ func optimizePNGBytes(input []byte) ([]byte, bool) {
 		out.Write(crc[:])
 	}
 	if out.Len() >= len(input) {
+		p(100)
 		return nil, false
 	}
+	p(100)
 	return out.Bytes(), true
 }
 
 func optimizePNGFile(path string) error {
+	_, _, e := optimizePNGFileStats(path)
+	return e
+}
+
+// optimizePNGFileStats 在无损压缩成功时返回节省的字节数与是否发生替换。
+func optimizePNGFileStats(path string) (int64, bool, error) {
+	return optimizePNGFileStatsProgress(path, nil)
+}
+
+// optimizePNGFileStatsProgress 与 optimizePNGFileStats 相同，额外按阶段上报 0-100 的进度。
+func optimizePNGFileStatsProgress(path string, progress func(int)) (int64, bool, error) {
+	p := func(v int) {
+		if progress != nil {
+			progress(v)
+		}
+	}
+	p(5)
 	f, e := os.Open(path)
 	if e != nil {
-		return e
+		return 0, false, e
 	}
 	data, e := io.ReadAll(io.LimitReader(f, maxPNGBytes+1))
 	f.Close()
 	if e != nil {
-		return e
+		return 0, false, e
 	}
 	if len(data) > maxPNGBytes {
-		return nil
+		p(100)
+		return 0, false, nil
 	}
-	out, ok := optimizePNGBytes(data)
+	out, ok := optimizePNGBytesProgress(data, progress)
 	if !ok {
-		return nil
+		return 0, false, nil
 	}
 	tmp, e := os.CreateTemp(filepath.Dir(path), ".optimize-*")
 	if e != nil {
-		return e
+		return 0, false, e
 	}
 	name := tmp.Name()
 	defer os.Remove(name)
 	if _, e = tmp.Write(out); e != nil {
 		tmp.Close()
-		return e
+		return 0, false, e
 	}
 	if e = tmp.Sync(); e != nil {
 		tmp.Close()
-		return e
+		return 0, false, e
 	}
 	if e = tmp.Close(); e != nil {
-		return e
+		return 0, false, e
 	}
 	if e = os.Rename(name, path); e != nil {
-		return e
+		return 0, false, e
 	}
-	return nil
+	p(100)
+	return int64(len(data) - len(out)), true, nil
 }
 
 func parsePNGLayout(ihdr []byte) (pngLayout, bool) {
@@ -270,15 +307,28 @@ func inflatePNG(data []byte) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-func deflatePNG(data []byte) ([]byte, bool) {
+// deflatePNGProgress 使用最佳压缩级别进行 zlib 压缩，并按已写入的未压缩字节上报
+// 0-100 的进度。分块写入不改变最终压缩结果（未显式 Flush），仅提供更细的进度粒度。
+func deflatePNGProgress(data []byte, progress func(int)) ([]byte, bool) {
 	var out bytes.Buffer
 	w, e := zlib.NewWriterLevel(&out, zlib.BestCompression)
 	if e != nil {
 		return nil, false
 	}
-	if _, e = w.Write(data); e != nil {
-		w.Close()
-		return nil, false
+	const chunk = 64 << 10
+	for off := 0; off < len(data); {
+		end := off + chunk
+		if end > len(data) {
+			end = len(data)
+		}
+		if _, e = w.Write(data[off:end]); e != nil {
+			w.Close()
+			return nil, false
+		}
+		off = end
+		if progress != nil {
+			progress(int(int64(off) * 100 / int64(len(data))))
+		}
 	}
 	if e = w.Close(); e != nil {
 		return nil, false
@@ -353,7 +403,8 @@ func unfilterPNG(filtered []byte, l pngLayout) ([]byte, bool) {
 
 // filterPNGAdaptive picks the filter with the smallest sum of absolute
 // signed differences for each row, which usually compresses better.
-func filterPNGAdaptive(pix []byte, l pngLayout) []byte {
+// progress 按已处理行数上报 0-100 的进度（每 64 行采样一次）。
+func filterPNGAdaptive(pix []byte, l pngLayout, progress func(int)) []byte {
 	stride := l.rowBytes
 	out := make([]byte, l.height*(stride+1))
 	cand := make([]byte, stride)
@@ -384,6 +435,9 @@ func filterPNGAdaptive(pix []byte, l pngLayout) []byte {
 		}
 		out[y*(stride+1)] = bestType
 		copy(out[y*(stride+1)+1:], bestRow)
+		if progress != nil && (y&63) == 0 {
+			progress(int(int64(y+1) * 100 / int64(l.height)))
+		}
 	}
 	return out
 }
