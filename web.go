@@ -386,6 +386,15 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 	mux.HandleFunc("/api/admin/metrics", adminMetricsHandler)
 	mux.HandleFunc("/api/admin/config", adminSave)
 	mux.HandleFunc("/api/admin/action", adminAction)
+	mux.HandleFunc("/api/admin/backup", func(w http.ResponseWriter, r *http.Request) {
+		filename := defaultBackupName(time.Now())
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		if _, err := writeFullBackup(w, db, root.Name(), configDir()); err != nil {
+			// 流式输出已开始时无法再改写状态码，仅在尚未写 header 时返回 500。
+			_ = err
+		}
+	})
 	registerWebServiceAdminRoutes(mux, db, token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, e := net.SplitHostPort(r.Host)

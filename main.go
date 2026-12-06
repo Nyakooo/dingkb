@@ -15,6 +15,12 @@ func main() {
 			err = runWeb()
 		case "mcp":
 			err = runMCPStdio()
+		case "backup":
+			err = runBackupCLI(os.Args[2:])
+		case "update":
+			err = runUpdate(os.Args[2:], os.Stdout)
+		case "version", "-v", "--version":
+			fmt.Println("dingkb", appVersion)
 		case "start":
 			err = startWorker()
 		case "stop":
@@ -26,7 +32,7 @@ func main() {
 		case "_worker":
 			err = worker()
 		default:
-			err = fmt.Errorf("用法: dingkb [start|status|stop|sync|web|mcp]")
+			err = fmt.Errorf("用法: dingkb [start|status|stop|sync|web|mcp|backup|update|version]")
 		}
 	}
 	if err != nil {

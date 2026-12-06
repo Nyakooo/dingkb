@@ -42,8 +42,20 @@
 
     const resourceCard = el('article', 'card resource-card');
     const resHead = el('div', 'resource-head');
-    const resTitle = el('div'); resTitle.append(el('h3', '', '资源占用'), el('p', 'resource-sub', '本地静态资源占用，每 2 秒刷新；可按类别单独压缩。'));
-    resHead.append(resTitle);
+    const resTitle = el('div'); resTitle.append(el('h3', '', '资源占用'), el('p', 'resource-sub', '本地静态资源占用，每 2 秒刷新；可按类别单独压缩，或一键打包导出全量数据与配置。'));
+    const backupBtn = el('button', 'btn primary', '全量打包导出 (.zip)');
+    backupBtn.type = 'button';
+    backupBtn.title = '流式打包数据库热快照、附件、缩略图、头像与本机配置（支持后台运行时热备份）';
+    backupBtn.addEventListener('click', () => {
+      note('正在生成全量备份 ZIP，浏览器将自动开始下载…');
+      const a = document.createElement('a');
+      a.href = '/api/admin/backup';
+      a.download = '';
+      document.body.append(a);
+      a.click();
+      a.remove();
+    });
+    resHead.append(resTitle, backupBtn);
     const resGrid = el('div', 'resource-grid');
     const diskBlock = el('div', 'resource-block');
     diskBlock.append(el('div', 'resource-label', '静态资源'), Object.assign(el('div', 'disk-stats'), { id: 'disk-stats' }));
