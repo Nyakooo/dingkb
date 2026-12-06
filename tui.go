@@ -39,17 +39,20 @@ type tuiModel struct {
 	statusErr     error
 }
 
-// menuNames 仅包含可编辑设置与操作项；账号目录、UID 与数据库版本为自动识别的只读信息。
-var menuNames = []string{"文档路径", "同步间隔", "保存设置", "刷新状态", "启动后台", "停止后台", "立即同步"}
+// menuNames 仅包含可通过方向键/jk 切换的可编辑设置项；下方操作直接通过快捷键触发。
+var menuNames = []string{"文档路径", "同步间隔"}
 
 const (
 	menuRoot = iota
 	menuMinutes
-	menuSave
-	menuStatus
-	menuStart
-	menuStop
-	menuSync
+)
+
+const (
+	actSave = iota
+	actStatus
+	actStart
+	actStop
+	actSync
 )
 
 const (
@@ -313,12 +316,12 @@ func readStatus() (string, error) {
 	return fmt.Sprintf("运行中 · 同步中: %v · 上次成功: %s · 下次: %s · 新增: %d · 错误: %s", s.Syncing, formatShortTime(s.LastSuccess), formatShortTime(s.Next), s.Count, emptyDash(s.LastError)), nil
 }
 
-func (m *tuiModel) runAction(idx int) tea.Cmd {
+func (m *tuiModel) runAction(action int) tea.Cmd {
 	if m.busy {
 		return nil
 	}
-	switch idx {
-	case menuSave:
+	switch action {
+	case actSave:
 		if err := saveConfig(&m.config); err != nil {
 			m.notice = "错误：" + err.Error()
 		} else {
@@ -326,10 +329,10 @@ func (m *tuiModel) runAction(idx int) tea.Cmd {
 			m.notice = "设置已保存；后台运行时需重启后生效"
 		}
 		return nil
-	case menuStatus:
+	case actStatus:
 		m.busy = true
 		return func() tea.Msg { s, e := readStatus(); return tuiResult{s, e} }
-	case menuStart:
+	case actStart:
 		if e := saveConfig(&m.config); e != nil {
 			m.notice = "错误：" + e.Error()
 			return nil
@@ -337,12 +340,12 @@ func (m *tuiModel) runAction(idx int) tea.Cmd {
 		m.dirty = false
 		m.busy = true
 		return func() tea.Msg { return tuiResult{"后台已启动", startWorkerOutput(false)} }
-	case menuStop:
+	case actStop:
 		m.busy = true
 		return func() tea.Msg {
 			return tuiResult{"已请求停止；当前同步完成后后台会退出", callWorker("stop")}
 		}
-	case menuSync:
+	case actSync:
 		m.busy = true
 		return func() tea.Msg { return tuiResult{"已请求立即同步", commandWorkerOutput("sync", false)} }
 	}
@@ -414,15 +417,15 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = "已修改，按 w 或选择“保存设置”生效"
 			}
 		case "w":
-			return m, m.runAction(menuSave)
+			return m, m.runAction(actSave)
 		case "r":
-			return m, m.runAction(menuStatus)
+			return m, m.runAction(actStatus)
 		case "s":
-			return m, m.runAction(menuStart)
+			return m, m.runAction(actStart)
 		case "t":
-			return m, m.runAction(menuStop)
+			return m, m.runAction(actStop)
 		case "y":
-			return m, m.runAction(menuSync)
+			return m, m.runAction(actSync)
 		case "d":
 			if detected, msg := detectAccount(m.config); msg != "" {
 				m.notice = "错误：" + msg
@@ -440,15 +443,12 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.busy {
 				return m, nil
 			}
-			if m.cursor <= menuMinutes {
-				m.editing = true
-				m.input.SetValue(m.value())
-				m.input.CursorEnd()
-				m.input.Focus()
-				m.notice = ""
-				return m, textinput.Blink
-			}
-			return m, m.runAction(m.cursor)
+			m.editing = true
+			m.input.SetValue(m.value())
+			m.input.CursorEnd()
+			m.input.Focus()
+			m.notice = ""
+			return m, textinput.Blink
 		}
 	}
 	return m, nil
@@ -613,41 +613,31 @@ func (m tuiModel) renderControlsCard(cardW, minHeight int) string {
 		}
 	}
 
-	lines = append(lines, "", divider, tuiSectionStyle.Render("操作"), "")
+	lines = append(lines, "", divider, tuiSectionStyle.Render("快捷操作"), "")
 
-	hotkeys := map[int]string{
-		menuSave:   "w",
-		menuStatus: "r",
-		menuStart:  "s",
-		menuStop:   "t",
-		menuSync:   "y",
+	actions := []struct {
+		id   int
+		name string
+		key  string
+	}{
+		{actSave, "保存设置", "w"},
+		{actStatus, "刷新状态", "r"},
+		{actStart, "启动后台", "s"},
+		{actStop, "停止后台", "t"},
+		{actSync, "立即同步", "y"},
 	}
-	for i := menuSave; i < len(menuNames); i++ {
-		selected := m.cursor == i
-		name := menuNames[i]
-		dimmed := (i == menuStart && m.state.Running) || ((i == menuStop || i == menuSync) && !m.state.Running)
-
-		if selected {
-			leftText := "❯ " + name
-			keyText := tuiSelKey.Render(hotkeys[i])
-			gap := innerW - lipgloss.Width(leftText) - lipgloss.Width(keyText)
-			if gap < 1 {
-				gap = 1
-			}
-			row := tuiSelAccent.Render(leftText) + tuiSelPad.Render(strings.Repeat(" ", gap)) + keyText
-			lines = append(lines, row)
-		} else {
-			keyText := tuiKeyStyle.Render(hotkeys[i])
-			left := "  " + tuiValueStyle.Render(name)
-			if dimmed {
-				left = "  " + tuiDimStyle.Render(name)
-			}
-			gap := innerW - lipgloss.Width(left) - lipgloss.Width(keyText)
-			if gap < 1 {
-				gap = 1
-			}
-			lines = append(lines, left+strings.Repeat(" ", gap)+keyText)
+	for _, a := range actions {
+		dimmed := (a.id == actStart && m.state.Running) || ((a.id == actStop || a.id == actSync) && !m.state.Running)
+		keyText := tuiKeyStyle.Render(a.key)
+		left := "  " + tuiValueStyle.Render(a.name)
+		if dimmed {
+			left = "  " + tuiDimStyle.Render(a.name)
 		}
+		gap := innerW - lipgloss.Width(left) - lipgloss.Width(keyText)
+		if gap < 1 {
+			gap = 1
+		}
+		lines = append(lines, left+strings.Repeat(" ", gap)+keyText)
 	}
 
 	style := tuiFocusCard.Width(cardW - 2)
