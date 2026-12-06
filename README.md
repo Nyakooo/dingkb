@@ -9,6 +9,24 @@ DingKB 将本机钉钉聊天记录增量同步到本地 SQLite，提供 **终端
 
 ## 快速开始
 
+### 一键安装（推荐）
+
+**Linux / macOS**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Nyakooo/dingkb/master/install.sh | sh
+```
+
+**Windows (PowerShell)**：
+
+```powershell
+irm https://raw.githubusercontent.com/Nyakooo/dingkb/master/install.ps1 | iex
+```
+
+> 安装脚本会自动识别系统与架构（amd64/arm64），从 GitHub Latest Release 下载并校验 SHA-256，安装完成后直接运行 `dingkb` 即可；后续可通过 `dingkb update` 一键升级。
+
+### 从源码构建
+
 ```bash
 # Linux / macOS
 go build -o dingkb .
