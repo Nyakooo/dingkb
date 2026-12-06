@@ -158,3 +158,23 @@ func TestRecoverMissingFromLocalCache(t *testing.T) {
 		t.Fatal("资源内容不符", e)
 	}
 }
+
+func TestBackfillRemoteImage(t *testing.T) {
+	db, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{`INSERT INTO conversations(id,name,kind) VALUES('c','c','群聊')`, `INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m','c','a',1,'[图片]',2)`, `INSERT INTO message_source VALUES('m','{"filename":"photo.jpg","url":"https://down-cdn.dingtalk.com/media/test.jpg"}','')`} {
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = backfillImageAssets(db); err != nil {
+		t.Fatal(err)
+	}
+	var url, kind string
+	if err = db.QueryRow(`SELECT r.url,a.kind FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.message_key='m'`).Scan(&url, &kind); err != nil || kind != "image" || url != "https://down-cdn.dingtalk.com/media/test.jpg" {
+		t.Fatalf("remote image missing: %q %q %v", url, kind, err)
+	}
+}

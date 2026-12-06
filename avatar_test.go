@@ -42,3 +42,15 @@ func TestAvatarFileByMedia(t *testing.T) {
 		t.Fatalf("不存在的 mediaId 不应命中: %s", got)
 	}
 }
+
+func TestAvatarMediaURL(t *testing.T) {
+	// Encoded metadata ends with two MessagePack uint16 dimensions.
+	id := "@lADPEj_RiGhUdKjNC9TNC9A"
+	got := avatarMediaURLs(id)
+	if len(got) != 2 || got[0] != "https://down-cdn.dingtalk.com/media/lADPEj_RiGhUdKjNC9TNC9A_3024_3028.jpg" {
+		t.Fatalf("unexpected URLs: %v", got)
+	}
+	if len(avatarMediaURLs("@../../bad")) != 0 {
+		t.Fatal("invalid id accepted")
+	}
+}

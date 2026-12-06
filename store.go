@@ -216,8 +216,7 @@ func copyResource(src, dest string) error {
 }
 func cacheCandidates(base string) map[string][]string {
 	found := map[string][]string{}
-	for _, name := range []string{"ImageFiles", "AudioFiles", "VideoFiles", "resource_cache"} {
-		root := filepath.Join(base, name)
+	for _, root := range []string{filepath.Join(base, "ImageFiles"), filepath.Join(base, "AudioFiles"), filepath.Join(base, "VideoFiles"), filepath.Join(base, "resource_cache"), filepath.Join(filepath.Dir(base), "globalStorage", "resource_cache")} {
 		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, e error) error {
 			if e != nil {
 				return nil
@@ -528,7 +527,7 @@ func backfillImageAssets(db *sql.DB) error {
 	if e != nil {
 		return e
 	}
-	type image struct{ key, name, path string }
+	type image struct{ key, name, path, remote string }
 	var images []image
 	for rows.Next() {
 		var key, raw string
@@ -539,15 +538,25 @@ func backfillImageAssets(db *sql.DB) error {
 		var c struct {
 			Filepath string `json:"filepath"`
 			Filename string `json:"filename"`
+			URL      string `json:"url"`
 		}
-		if json.Unmarshal([]byte(raw), &c) != nil || !filepath.IsAbs(c.Filepath) {
+		if json.Unmarshal([]byte(raw), &c) != nil {
+			continue
+		}
+		if _, err := allowedRemote(c.URL); err != nil {
+			c.URL = ""
+		}
+		if !filepath.IsAbs(c.Filepath) && c.URL == "" {
 			continue
 		}
 		name := c.Filename
 		if name == "" {
 			name = filepath.Base(c.Filepath)
+			if name == "." || name == "" {
+				name = "图片.jpg"
+			}
 		}
-		images = append(images, image{key: key, name: name, path: c.Filepath})
+		images = append(images, image{key: key, name: name, path: c.Filepath, remote: c.URL})
 	}
 	e = rows.Err()
 	rows.Close()
@@ -558,6 +567,11 @@ func backfillImageAssets(db *sql.DB) error {
 		id := idHash(v.key + "\x00" + "0")
 		if _, e = db.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,'','image') ON CONFLICT(id) DO UPDATE SET source=excluded.source`, id, v.key, v.name, v.path); e != nil {
 			return e
+		}
+		if v.remote != "" {
+			if _, e = db.Exec(`INSERT INTO asset_remote(asset_id,url) VALUES(?,?) ON CONFLICT(asset_id) DO UPDATE SET url=excluded.url`, id, v.remote); e != nil {
+				return e
+			}
 		}
 	}
 	return nil

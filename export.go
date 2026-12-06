@@ -136,6 +136,10 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			}
 		}
 	}
+	var imageTable bool
+	if e := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_image_info')`).Scan(&imageTable); e != nil {
+		return nil, e
+	}
 	if progress != nil {
 		progress("解析图片信息", 0, len(out))
 	}
@@ -144,28 +148,30 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			progress("解析图片信息", i, len(out))
 		}
 		if out[i].kind == 2 || strings.Contains(out[i].text, "[图片]") {
-			ir, e := s.db.Query(`SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, out[i].cid, out[i].mid)
-			if e != nil {
-				return nil, e
-			}
-			for ir.Next() {
-				var p, remote sql.NullString
-				if e = ir.Scan(&p, &remote); e != nil {
-					ir.Close()
+			if imageTable {
+				ir, e := s.db.Query(`SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, out[i].cid, out[i].mid)
+				if e != nil {
 					return nil, e
 				}
-				if p.String != "" || remote.String != "" {
-					name := filepath.Base(p.String)
-					if p.String == "" {
-						name = "图片"
+				for ir.Next() {
+					var p, remote sql.NullString
+					if e = ir.Scan(&p, &remote); e != nil {
+						ir.Close()
+						return nil, e
 					}
-					out[i].images = append(out[i].images, attachment{name: name, path: p.String, remote: remote.String})
+					if p.String != "" || remote.String != "" {
+						name := filepath.Base(p.String)
+						if p.String == "" {
+							name = "图片"
+						}
+						out[i].images = append(out[i].images, attachment{name: name, path: p.String, remote: remote.String})
+					}
 				}
-			}
-			e = ir.Err()
-			ir.Close()
-			if e != nil {
-				return nil, e
+				e = ir.Err()
+				ir.Close()
+				if e != nil {
+					return nil, e
+				}
 			}
 			if len(out[i].images) == 0 {
 				var c struct {

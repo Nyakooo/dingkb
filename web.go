@@ -11,12 +11,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -406,8 +404,6 @@ func runWeb() error {
 	url := "http://" + listener.Addr().String() + "/"
 	fmt.Println("本地聊天页面已启动，按 Ctrl+C 关闭。若浏览器未打开，请复制以下地址：")
 	fmt.Println(url)
-	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Start()
+	openBrowser(url)
 	return http.Serve(listener, webHandler(root, db, c.UID))
 }

@@ -19,13 +19,22 @@ const maxRemoteAssetBytes int64 = 32 << 20
 
 func allowedRemote(raw string) (*url.URL, error) {
 	u, e := url.Parse(raw)
-	if e != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "down.dingtalk.com") || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+	if e != nil || u.Scheme != "https" || !(strings.EqualFold(u.Hostname(), "down.dingtalk.com") || strings.EqualFold(u.Hostname(), "down-cdn.dingtalk.com")) || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("不支持的资源地址")
 	}
 	return u, nil
 }
 func downloadRemote(ctx context.Context, client *http.Client, raw, dest string) error {
+	return downloadResource(ctx, client, raw, dest, false)
+}
+func downloadAvatar(ctx context.Context, client *http.Client, raw, dest string) error {
+	return downloadResource(ctx, client, raw, dest, true)
+}
+func downloadResource(ctx context.Context, client *http.Client, raw, dest string, avatar bool) error {
 	u, e := allowedRemote(raw)
+	if e != nil && avatar && platformAvatarURLAllowed(raw) {
+		u, e = url.Parse(raw)
+	}
 	if e != nil {
 		return e
 	}
@@ -81,7 +90,7 @@ func downloadRemote(ctx context.Context, client *http.Client, raw, dest string) 
 	return os.Rename(tmp, dest)
 }
 func downloadMissing(ctx context.Context, db *sql.DB, root string, progress func(string, int, int)) error {
-	rows, e := db.Query(`SELECT a.id,a.name,r.url FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.local_path='' AND r.last_attempt<? ORDER BY r.last_attempt LIMIT 8`, time.Now().Add(-6*time.Hour).Unix())
+	rows, e := db.Query(`SELECT a.id,a.name,r.url FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.local_path='' AND r.last_attempt<? AND (r.url LIKE 'https://down.dingtalk.com/%' OR r.url LIKE 'https://down-cdn.dingtalk.com/%') ORDER BY r.last_attempt LIMIT 8`, time.Now().Add(-6*time.Hour).Unix())
 	if e != nil {
 		return e
 	}

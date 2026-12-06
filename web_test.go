@@ -67,6 +67,8 @@ func TestConversationAvatarID(t *testing.T) {
 func TestAdminEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
 	root := filepath.Join(dir, "kb")
 	if e := os.MkdirAll(root, 0700); e != nil {
 		t.Fatal(e)

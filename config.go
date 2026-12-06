@@ -12,8 +12,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"golang.org/x/sys/windows"
 )
 
 type config struct {
@@ -25,12 +23,9 @@ type config struct {
 	Token   string `json:"token"`
 }
 
-func configDir() string { return filepath.Join(os.Getenv("APPDATA"), "DingKB") }
+func configDir() string { return filepath.Join(platformConfigDir(), "DingKB") }
 func loadConfig() (config, error) {
-	documents, e := windows.KnownFolderPath(windows.FOLDERID_Documents, windows.KF_FLAG_DEFAULT)
-	if e != nil {
-		documents = filepath.Join(os.Getenv("USERPROFILE"), "Documents")
-	}
+	documents := platformDocuments()
 	c := config{Root: filepath.Join(documents, "DingKB"), Version: "3", Minutes: 10}
 	b, e := os.ReadFile(filepath.Join(configDir(), "config.json"))
 	if e == nil {
@@ -83,7 +78,7 @@ func saveConfig(c *config) error {
 func discover() []string {
 	out := []string{}
 	seen := map[string]bool{}
-	for _, base := range []string{filepath.Join(os.Getenv("APPDATA"), "DingTalk"), filepath.Join(os.Getenv("LOCALAPPDATA"), "DingTalk"), filepath.Join(os.Getenv("USERPROFILE"), "DingTalk")} {
+	for _, base := range dingTalkDirs() {
 		entries, _ := os.ReadDir(base)
 		for _, x := range entries {
 			if !x.IsDir() || !(strings.HasSuffix(x.Name(), "_v3") || strings.HasSuffix(x.Name(), "_v2")) {
@@ -100,7 +95,11 @@ func discover() []string {
 }
 
 func discoverUID(dir string) string {
-	files, _ := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "DingTalk", "log", "gaea.log*"))
+	var files []string
+	for _, base := range dingTalkDirs() {
+		matches, _ := filepath.Glob(filepath.Join(base, "log", "gaea.log*"))
+		files = append(files, matches...)
+	}
 	sort.Sort(sort.Reverse(sort.StringSlice(files)))
 	re := regexp.MustCompile(`(?:retakeTokenOnStatus success, uid=|real_uid=)([0-9]{9,10})`)
 	seen := map[string]bool{}

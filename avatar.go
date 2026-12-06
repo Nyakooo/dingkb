@@ -3,10 +3,16 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"image"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // syncAvatars 把本机钉钉缓存里的真实头像复制进知识库，供网页展示。
@@ -52,7 +58,9 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 		return e
 	}
 
+	logURLs := platformAvatarURLs(c.DataDir)
 	var done atomic.Int64
+	var remoteAttempts atomic.Int64
 	e = forEachConcurrent(ctx, len(uids), syncWorkers(), func(_ context.Context, i int) error {
 		uid := uids[i]
 		defer func() {
@@ -68,6 +76,11 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 			}
 		}
 		if src == "" {
+			for _, id := range media[uid] {
+				if err := syncRemoteAvatar(ctx, db, c.Root, uid, id, logURLs[strings.TrimPrefix(strings.TrimSpace(id), "@")], &remoteAttempts); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		ext := safeExtension(filepath.Base(src))
@@ -81,11 +94,11 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 	if e != nil {
 		return e
 	}
-	return syncGroupAvatars(ctx, db, c, s, progress)
+	return syncGroupAvatars(ctx, db, c, s, progress, logURLs)
 }
 
 // syncGroupAvatars 把群聊图标同步到 avatars 表，键为 "g:<会话ID>"。
-func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progress func(string, int, int)) error {
+func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progress func(string, int, int), logURLs map[string]string) error {
 	media := map[string]string{}
 	rows, e := s.db.Query(`SELECT cid, coalesce(icon,''), coalesce(groupIcon,'') FROM tbconversation`)
 	if e != nil {
@@ -129,6 +142,7 @@ func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, p
 		progress("同步群头像", 0, len(cids))
 	}
 	var done atomic.Int64
+	var remoteAttempts atomic.Int64
 	return forEachConcurrent(ctx, len(cids), syncWorkers(), func(_ context.Context, i int) error {
 		cid := cids[i]
 		defer func() {
@@ -139,7 +153,7 @@ func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, p
 		}()
 		src := avatarFileByMedia(c.DataDir, media[cid])
 		if src == "" {
-			return nil
+			return syncRemoteAvatar(ctx, db, c.Root, "g:"+cid, media[cid], logURLs[strings.TrimPrefix(strings.TrimSpace(media[cid]), "@")], &remoteAttempts)
 		}
 		ext := safeExtension(filepath.Base(src))
 		key := "g:" + cid
@@ -189,4 +203,108 @@ func avatarFileByMedia(dataDir, mediaID string) string {
 		}
 	}
 	return ""
+}
+
+// avatarMediaURLs reconstructs public image URLs only when the media ID embeds dimensions.
+func avatarMediaURLs(media string) []string {
+	id := strings.TrimPrefix(strings.TrimSpace(media), "@")
+	if len(id) == 0 || len(id) > 128 {
+		return nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(id)
+	if err != nil || len(b) < 4 {
+		return nil
+	}
+	pop := func() int {
+		if len(b) == 0 {
+			return 0
+		}
+		if len(b) >= 3 && b[len(b)-3] == 0xcd {
+			n := int(binary.BigEndian.Uint16(b[len(b)-2:]))
+			b = b[:len(b)-3]
+			return n
+		}
+		if len(b) >= 2 && b[len(b)-2] == 0xcc {
+			n := int(b[len(b)-1])
+			b = b[:len(b)-2]
+			return n
+		}
+		if b[len(b)-1] < 128 {
+			n := int(b[len(b)-1])
+			b = b[:len(b)-1]
+			return n
+		}
+		return 0
+	}
+	width, height := pop(), pop()
+	if width <= 0 || height <= 0 || width > 10000 || height > 10000 {
+		return nil
+	}
+	base := fmt.Sprintf("https://down-cdn.dingtalk.com/media/%s_%d_%d", id, width, height)
+	return []string{base + ".jpg", base + ".png"}
+}
+
+func syncRemoteAvatar(ctx context.Context, db *sql.DB, root, uid, media, logURL string, attempts *atomic.Int64) error {
+	urls := avatarMediaURLs(media)
+	if platformAvatarURLAllowed(logURL) {
+		urls = append([]string{logURL}, urls...)
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	key := idHash(uid + "\x00" + media)
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS avatar_remote(key TEXT PRIMARY KEY,last_attempt INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	var existing int
+	if err := db.QueryRow(`SELECT count(*) FROM avatars WHERE uid=?`, uid).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return nil
+	}
+	var last int64
+	err := db.QueryRow(`SELECT last_attempt FROM avatar_remote WHERE key=?`, key).Scan(&last)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if time.Since(time.Unix(last, 0)) < 6*time.Hour {
+		return nil
+	}
+	if attempts.Add(1) > 32 {
+		return nil
+	}
+	if _, err = db.Exec(`INSERT INTO avatar_remote(key,last_attempt) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET last_attempt=excluded.last_attempt`, key, time.Now().Unix()); err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if platformAvatarURLAllowed(req.URL.String()) {
+			return nil
+		}
+		_, err := allowedRemote(req.URL.String())
+		return err
+	}}
+	for _, u := range urls {
+		rel := filepath.ToSlash(filepath.Join("avatars", key+filepath.Ext(u)))
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if downloadAvatar(ctx, client, u, path) != nil {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		_, _, err = image.DecodeConfig(f)
+		f.Close()
+		if err != nil {
+			os.Remove(path)
+			continue
+		}
+		_, err = db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET local_path=excluded.local_path`, uid, rel)
+		return err
+	}
+	return nil
 }

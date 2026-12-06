@@ -148,3 +148,30 @@ func TestSingleConversationUsesContactName(t *testing.T) {
 	}
 	t.Fatal("未找到单聊")
 }
+
+func TestReadItemsWithoutImageTable(t *testing.T) {
+	s := fixture(t)
+	var seq int
+	var name, path string
+	if err := s.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`DROP TABLE im_image_info`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO tbmsg_000 VALUES (2,102,'chat',7,2,'{"filepath":"/tmp/photo.png","filename":"photo.png"}','','',1733014800001,0)`); err != nil {
+		t.Fatal(err)
+	}
+	items, err := readItems(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || len(items[1].images) != 1 || items[1].images[0].name != "photo.png" {
+		t.Fatalf("image fallback failed: %+v", items)
+	}
+}

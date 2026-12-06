@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -179,7 +178,7 @@ func startWorkerOutput(output bool) error {
 		return e
 	}
 	cmd := exec.Command(exe, "_worker")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x00000200}
+	detachWorker(cmd)
 	if e = cmd.Start(); e != nil {
 		return e
 	}
