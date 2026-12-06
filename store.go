@@ -141,6 +141,27 @@ func openStore(root string) (*sql.DB, error) {
 	}
 	return db, nil
 }
+
+// openReadOnlyStore 打开只读多连接池，供常驻后台的 Web 浏览与 RESTful/MCP 并发查询使用。
+func openReadOnlyStore(root string) (*sql.DB, error) {
+	initDB, err := openStore(root)
+	if err != nil {
+		return nil, err
+	}
+	initDB.Close()
+
+	u := url.URL{Scheme: "file", Opaque: filepath.ToSlash(filepath.Join(root, "dingkb.db"))}
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
 func ensureColumn(db *sql.DB, table, column, ddl string) error {
 	rows, e := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, table))
 	if e != nil {

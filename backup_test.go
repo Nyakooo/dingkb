@@ -143,13 +143,18 @@ func TestWriteFullBackupAndHTTPDownload(t *testing.T) {
 		t.Fatalf("manifest.json 内容不一致: %+v", parsedManifest)
 	}
 
-	// 验证 Web 接口 /api/admin/backup 流式输出有效 ZIP
+	// 验证 Web 接口 /api/admin/backup 在只读连接池下流式输出有效 ZIP
+	roDB, err := openReadOnlyStore(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roDB.Close()
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	h := webHandlerWithToken(root, db, "100000001", "tok")
+	h := webHandlerWithToken(root, roDB, "100000001", "tok")
 	req := httptest.NewRequest("GET", "http://127.0.0.1:52745/api/admin/backup", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

@@ -388,11 +388,9 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 	mux.HandleFunc("/api/admin/action", adminAction)
 	mux.HandleFunc("/api/admin/backup", func(w http.ResponseWriter, r *http.Request) {
 		filename := defaultBackupName(time.Now())
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-		if _, err := writeFullBackup(w, db, root.Name(), configDir()); err != nil {
-			// 流式输出已开始时无法再改写状态码，仅在尚未写 header 时返回 500。
-			_ = err
+		lw := &lazyZipWriter{w: w, filename: filename}
+		if _, err := writeFullBackup(lw, db, root.Name(), configDir()); err != nil && !lw.started {
+			http.Error(w, "生成全量备份失败: "+err.Error(), http.StatusInternalServerError)
 		}
 	})
 	registerWebServiceAdminRoutes(mux, db, token)
@@ -425,38 +423,39 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		mux.ServeHTTP(w, r)
 	})
 }
-func runWeb() error {
-	c, e := loadConfig()
-	if e != nil {
-		return e
+type lazyZipWriter struct {
+	w        http.ResponseWriter
+	filename string
+	started  bool
+}
+
+func (l *lazyZipWriter) Write(p []byte) (int, error) {
+	if !l.started {
+		l.started = true
+		l.w.Header().Set("Content-Type", "application/zip")
+		l.w.Header().Set("Content-Disposition", `attachment; filename="`+l.filename+`"`)
 	}
-	if c.Token == "" {
-		if e = saveConfig(&c); e != nil {
-			return e
+	return l.w.Write(p)
+}
+
+func runWeb() error {
+	st, err := getStatus()
+	if err != nil || !st.Running {
+		fmt.Println("后台服务未运行，正在自动启动…")
+		if err = startWorkerOutput(false); err != nil {
+			return err
+		}
+		st, err = getStatus()
+		if err != nil {
+			return err
 		}
 	}
-	db, e := openStore(c.Root)
-	if e != nil {
-		return e
+	u := st.WebURL
+	if u == "" {
+		u = fmt.Sprintf("http://127.0.0.1:%d/", webPort)
 	}
-	defer db.Close()
-	root, e := os.OpenRoot(c.Root)
-	if e != nil {
-		return e
-	}
-	defer root.Close()
-	listener, e := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", webPort))
-	if e != nil {
-		fmt.Printf("端口 %d 已被占用，改用随机端口。\n", webPort)
-		listener, e = net.Listen("tcp", "127.0.0.1:0")
-	}
-	if e != nil {
-		return e
-	}
-	defer listener.Close()
-	url := "http://" + listener.Addr().String() + "/"
-	fmt.Println("本地聊天页面已启动，按 Ctrl+C 关闭。若浏览器未打开，请复制以下地址：")
-	fmt.Println(url)
-	openBrowser(url)
-	return http.Serve(listener, webHandlerWithToken(root, db, c.UID, c.Token))
+	fmt.Println("正在打开本地聊天页面，若浏览器未自动弹出请复制以下地址：")
+	fmt.Println(u)
+	openBrowser(u)
+	return nil
 }

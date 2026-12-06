@@ -287,6 +287,7 @@ func getStatus() (status, error) {
 		if err == nil && json.Unmarshal(b, &state) == nil {
 			state.Running = false
 			state.Syncing = false
+			state.WebURL = ""
 			return state, nil
 		}
 		return state, nil

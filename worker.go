@@ -51,6 +51,7 @@ type status struct {
 	CompressTarget  string           `json:"compress_target,omitempty"`
 	CompressWorkers []workerProgress `json:"compress_workers,omitempty"`
 	Phases          []phaseStatus    `json:"phases,omitempty"`
+	WebURL          string           `json:"web_url,omitempty"`
 }
 
 // phaseTracker 记录一次同步中各阶段的顺序、完成状态与耗时。
@@ -156,8 +157,29 @@ func printStatus() error {
 	if e = json.NewDecoder(r.Body).Decode(&s); e != nil {
 		return e
 	}
-	fmt.Printf("状态：运行中（同步中：%v）\n%s\n上次成功：%s\n下次同步：%s\n最近新增：%d\n最近错误：%s\n", s.Syncing, formatProgress(s), s.LastSuccess, s.Next, s.Count, s.LastError)
+	fmt.Printf("状态：运行中（同步中：%v）\n%s\n", s.Syncing, formatProgress(s))
+	if s.WebURL != "" {
+		fmt.Printf("网页地址：%s\n", s.WebURL)
+	}
+	fmt.Printf("开放服务：http://%s/api/v1  |  MCP: http://%s/mcp\n", address, address)
+	fmt.Printf("上次成功：%s\n下次同步：%s\n最近新增：%d\n最近错误：%s\n", s.LastSuccess, s.Next, s.Count, s.LastError)
 	return nil
+}
+func printStartBanner(c config, st status, alreadyRunning bool) {
+	webURL := st.WebURL
+	if webURL == "" {
+		webURL = fmt.Sprintf("http://127.0.0.1:%d/", webPort)
+	}
+	if alreadyRunning {
+		fmt.Println("DingKB 后台服务已在运行中：")
+	} else {
+		fmt.Println("✓ DingKB 后台服务已启动（定时同步 + 本地网页 + RESTful/MCP）")
+	}
+	fmt.Printf("  本地网页：%s\n", webURL)
+	fmt.Printf("  RESTful ：http://%s/api/v1\n", address)
+	fmt.Printf("  MCP HTTP：http://%s/mcp\n", address)
+	fmt.Printf("  同步周期：每 %d 分钟\n", c.Minutes)
+	fmt.Println("提示：运行 dingkb web 可随时打开网页，dingkb stop 停止全部后台服务。")
 }
 func startWorker() error {
 	return startWorkerOutput(true)
@@ -171,6 +193,11 @@ func startWorkerOutput(output bool) error {
 		return errors.New("请先运行 dingkb，完成并保存设置")
 	}
 	if callWorker("ping") == nil {
+		if output {
+			st, _ := getStatus()
+			printStartBanner(c, st, true)
+			return nil
+		}
 		return errors.New("后台进程已经运行")
 	}
 	exe, e := os.Executable()
@@ -187,7 +214,8 @@ func startWorkerOutput(output bool) error {
 		time.Sleep(100 * time.Millisecond)
 		if callWorker("ping") == nil {
 			if output {
-				fmt.Println("后台进程已启动")
+				st, _ := getStatus()
+				printStartBanner(c, st, false)
 			}
 			return nil
 		}
@@ -281,13 +309,40 @@ func worker() error {
 			w.WriteHeader(200)
 		}
 	})
-	if serviceDB, err := openStore(c.Root); err == nil {
-		defer serviceDB.Close()
-		registerWorkerServiceRoutes(mux, serviceDB, c.Token)
+	if readDB, err := openReadOnlyStore(c.Root); err == nil {
+		defer readDB.Close()
+		registerWorkerServiceRoutes(mux, readDB, c.Token)
+		if webRoot, err := os.OpenRoot(c.Root); err == nil {
+			defer webRoot.Close()
+			webListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", webPort))
+			if err != nil {
+				webListener, err = net.Listen("tcp", "127.0.0.1:0")
+			}
+			if err == nil {
+				defer webListener.Close()
+				mu.Lock()
+				st.WebURL = "http://" + webListener.Addr().String() + "/"
+				mu.Unlock()
+				webServer := &http.Server{
+					Handler:           webHandlerWithToken(webRoot, readDB, c.UID, c.Token),
+					ReadHeaderTimeout: 5 * time.Second,
+				}
+				go webServer.Serve(webListener)
+				defer func() {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer shutCancel()
+					_ = webServer.Shutdown(shutCtx)
+				}()
+			}
+		}
 	}
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second}
 	go server.Serve(listener)
-	defer server.Close()
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutCancel()
+		_ = server.Shutdown(shutCtx)
+	}()
 	interval := time.Duration(c.Minutes) * time.Minute
 	timer := time.NewTimer(0)
 	defer timer.Stop()

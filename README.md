@@ -51,9 +51,9 @@ go build -o dingkb.exe .
 | 命令 | 说明 |
 | --- | --- |
 | `dingkb` | 打开终端界面（TUI） |
-| `dingkb start` / `stop` | 启动或安全停止常驻后台（每 10 分钟同步 + 开放服务） |
-| `dingkb status` / `sync` | 查看后台进度 / 触发立即同步 |
-| `dingkb web` | 启动本地网页（默认 `http://127.0.0.1:52745/`，`Ctrl+C` 关闭） |
+| `dingkb start` / `stop` | 启动或停止常驻后台（定时同步 + 本地网页 `52745` + RESTful/MCP `47639`） |
+| `dingkb status` / `sync` | 查看后台进度与访问地址 / 触发立即同步 |
+| `dingkb web` | 快捷打开本地网页（后台未运行时自动唤醒，不占用终端） |
 | `dingkb mcp` | 以 Stdio 模式运行 MCP 服务（供本地 AI 客户端直接拉起） |
 | `dingkb backup [路径.zip]` | 零停机全量热备份（数据库快照 + 全部静态资源 + 配置） |
 | `dingkb update [--check]` | 检查并带进度条自动更新至 GitHub 最新 Release |
