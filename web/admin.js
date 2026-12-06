@@ -70,17 +70,29 @@
 
     const formCard = el('article', 'card'), formTitle = el('h3', '', '设置');
     const form = el('form'); form.id = 'admin-form';
-    form.append(
+    const editRow = el('div', 'field-row field-row-main');
+    editRow.append(
       field('文档路径', 'root', 'text', { placeholder: '例如 C:\\Users\\你\\Documents\\DingKB' }),
-      field('钉钉账号目录', 'data_dir', 'text', { placeholder: '自动获取', readonly: 'readonly' }),
-      field('UID', 'uid', 'text', { placeholder: '自动获取', readonly: 'readonly' }),
-      field('数据库版本', 'version', 'select', [['3', 'V3'], ['2', 'V2']]),
       field('同步间隔（分钟）', 'minutes', 'number', { min: '1', max: '1440' })
     );
+    const roGroup = el('div', 'field-group');
+    roGroup.append(el('div', 'field-group-title', '自动识别（只读）'));
+    const roPair = el('div', 'field-row');
+    roPair.append(
+      field('UID', 'uid', 'text', { placeholder: '自动获取', readonly: 'readonly' }),
+      field('数据库版本', 'version', 'select', [['3', 'V3'], ['2', 'V2']])
+    );
+    roGroup.append(
+      field('钉钉账号目录', 'data_dir', 'text', { placeholder: '自动获取', readonly: 'readonly' }),
+      roPair
+    );
+    form.append(editRow, roGroup);
     form.elements.version.disabled = true;
+    const formActions = el('div', 'form-actions');
     const save = el('button', 'btn primary', '保存设置'); save.type = 'submit'; save.setAttribute('aria-keyshortcuts', 'Control+S');
     save.append(keyHint('Ctrl S'));
-    form.append(save);
+    formActions.append(save);
+    form.append(formActions);
     form.addEventListener('submit', async e => {
       e.preventDefault(); if (busy) return;
       busy = true; save.disabled = true;
