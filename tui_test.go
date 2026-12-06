@@ -38,14 +38,14 @@ func TestNavigationAndEditing(t *testing.T) {
 	if m.cursor != len(menuNames)-1 {
 		t.Fatal("应循环选择")
 	}
-	m.cursor = 3
+	m.cursor = menuMinutes
 	m, _ = press(m, "h")
-	if m.config.Version != "2" {
-		t.Fatal("h 应切换版本")
+	if m.config.Minutes != 9 {
+		t.Fatal("h 应减少同步间隔")
 	}
 	m, _ = press(m, "l")
-	if m.config.Version != "3" {
-		t.Fatal("l 应切换版本")
+	if m.config.Minutes != 10 {
+		t.Fatal("l 应增加同步间隔")
 	}
 	_, cmd := press(m, "q")
 	if cmd == nil {
@@ -54,7 +54,7 @@ func TestNavigationAndEditing(t *testing.T) {
 }
 func TestInvalidInterval(t *testing.T) {
 	m := newTUI(config{Minutes: 10})
-	m.cursor = 4
+	m.cursor = menuMinutes
 	if e := m.apply("0"); e == nil || m.config.Minutes != 10 {
 		t.Fatal("无效间隔不应保存")
 	}
@@ -140,4 +140,58 @@ func TestFormatPhaseLines(t *testing.T) {
 	if got := lines[len(lines)-1]; !strings.Contains(got, "同步完成") || !strings.Contains(got, "新增 2 条") {
 		t.Fatalf("完成摘要不正确: %q", got)
 	}
+}
+func TestTUIIntervalStepAndPhaseFold(t *testing.T) {
+	m := newTUI(config{Root: "/tmp/dingkb", DataDir: "/tmp/dt_v3", UID: "100000001", Version: "3", Minutes: 10})
+	m.cursor = menuMinutes
+	m, _ = press(m, "l")
+	if m.config.Minutes != 11 || !m.dirty {
+		t.Fatalf("l 应增加间隔并标记未保存: minutes=%d dirty=%v", m.config.Minutes, m.dirty)
+	}
+	m, _ = press(m, "h")
+	if m.config.Minutes != 10 {
+		t.Fatalf("h 应减少间隔: minutes=%d", m.config.Minutes)
+	}
+	phases := make([]phaseStatus, 12)
+	for i := range phases {
+		phases[i] = phaseStatus{Name: "阶段", Done: true}
+	}
+	m.state = status{Running: true, Phase: "同步完成", Phases: phases}
+	m.width, m.height = 80, 24
+	view := m.View()
+	if !strings.Contains(view, "已折叠") {
+		t.Fatal("窄屏大量阶段时应默认折叠")
+	}
+	if !strings.Contains(view, "自动识别 · 只读") || !strings.Contains(view, "100000001") {
+		t.Fatal("应展示只读账号信息卡片")
+	}
+	m, _ = press(m, "e")
+	if strings.Contains(m.View(), "已折叠") {
+		t.Fatal("按 e 应展开全部阶段")
+	}
+}
+func TestTUIMinSizeAndWideTiling(t *testing.T) {
+	m := newTUI(config{Root: "/tmp/dingkb", DataDir: "/tmp/dt_v3", UID: "100000001", Version: "3", Minutes: 10})
+	m.width, m.height = 48, 16
+	small := m.View()
+	if !strings.Contains(small, "终端窗口过小") || !strings.Contains(small, "60 × 20") {
+		t.Fatalf("小于最小尺寸时应提示放大窗口: %q", small)
+	}
+	m.width, m.height = 180, 42
+	wide := m.View()
+	if strings.Contains(wide, "终端窗口过小") {
+		t.Fatal("大窗口不应触发过小提示")
+	}
+	if maxLine := lipglossWidthMax(wide); maxLine < 150 {
+		t.Fatalf("大窗口应动态平铺占满宽度，当前最大行宽=%d", maxLine)
+	}
+}
+func lipglossWidthMax(s string) int {
+	max := 0
+	for _, line := range strings.Split(s, "\n") {
+		if w := len([]rune(line)); w > max {
+			max = w
+		}
+	}
+	return max
 }
