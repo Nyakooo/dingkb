@@ -69,7 +69,7 @@ Linux/macOS 使用 `go build -o dingkb .` 构建，运行 `./dingkb`。首次使
 ## 资源补全
 
 - 每次同步重查本地资源缓存，仅在同名候选唯一时补全。
-- 联网补全仅尝试 `https://down.dingtalk.com` 和 `https://down-cdn.dingtalk.com` 资源，遵循系统代理与 TLS 校验；头像在本地缓存缺失时会尝试公开的钉钉 CDN 地址；Linux 还会从本机钉钉日志匹配已加载头像的图片地址。
+- 联网补全仅尝试 `https://down.dingtalk.com` 和 `https://down-cdn.dingtalk.com` 资源，遵循系统代理与 TLS 校验；头像在本地缓存缺失时会尝试公开的钉钉 CDN 地址；Linux 和 macOS 还会尝试从本机钉钉日志匹配已加载头像的图片地址。
 - 失败、过期、需要登录、跨域重定向或超过 32 MiB 的资源保持缺失；每轮最多尝试 8 个附件，个人头像和群头像各最多尝试 32 个，失败后至少 6 小时重试。
 - 对支持的 JPEG、PNG、GIF 图片生成缩略图，其余格式保留原图。
 - 显示的资源状态与实际客户端缓存或链接权限有关。
@@ -85,4 +85,10 @@ Linux/macOS 使用 `go build -o dingkb .` 构建，运行 `./dingkb`。首次使
 
 ## Linux 和 macOS 支持情况
 
-程序可以在 Linux 和 macOS 构建并运行，网页、终端界面和后台使用相同的本地归档格式。已使用 Linux 钉钉 9.0.0 的本机数据库验证自动识别、同步和增量去重；其他版本的目录和数据库格式可能不同。macOS 钉钉真实数据尚未验证。自动识别失败时可在终端界面手动填写账号目录、UID 和版本。Linux/macOS 暂不支持扫描钉钉进程内存还原 2950 卡片，相关消息可能显示占位文字；进程资源指标仅统计网页进程。
+程序支持在 Linux 和 macOS 构建，网页、终端界面和后台使用相同的本地归档格式。已使用 Linux 钉钉 9.0.0 的本机数据库验证自动识别、同步和增量去重；其他版本的目录和数据库格式可能不同。macOS 钉钉真实数据尚未验证。自动识别失败时可在终端界面手动填写账号目录、UID 和版本。Linux/macOS 暂不支持扫描钉钉进程内存还原 2950 卡片，相关消息可能显示占位文字；进程资源指标仅统计网页进程。
+
+### macOS 设置
+
+程序会在 `~/Library/Application Support/DingTalkMac`、`~/Library/Application Support/DingTalk` 和钉钉应用沙盒目录 `~/Library/Containers/5ZSL2CJU2T.com.dingtalk.mac/Data/Library/Application Support/DingTalkMac` 查找账号。首次运行需确认账号目录、UID 和版本；识别失败时可手动填写。终端需要对钉钉数据目录有读取权限。
+
+macOS 的账号发现、解密、后台进程、资源恢复和浏览器启动尚未在真实 macOS 钉钉环境验证；不同客户端版本可能有差异。

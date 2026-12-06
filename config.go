@@ -96,12 +96,14 @@ func discover() []string {
 
 func discoverUID(dir string) string {
 	var files []string
-	for _, base := range dingTalkDirs() {
-		matches, _ := filepath.Glob(filepath.Join(base, "log", "gaea.log*"))
-		files = append(files, matches...)
+	for _, base := range append([]string{filepath.Dir(dir)}, dingTalkDirs()...) {
+		for _, name := range []string{"gaea.log*", "dingtalk_*.log*"} {
+			matches, _ := filepath.Glob(filepath.Join(base, "log", name))
+			files = append(files, matches...)
+		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(files)))
-	re := regexp.MustCompile(`(?:retakeTokenOnStatus success, uid=|real_uid=)([0-9]{9,10})`)
+	re := regexp.MustCompile(`(?i)(?:real_uid|myOpenId|uid|userId|openId)["'\s:=]+([0-9]{9,10})(?:[^0-9]|$)`)
 	seen := map[string]bool{}
 	db, err := os.Open(filepath.Join(dir, "DBFiles", "dingtalk.db"))
 	if err != nil {

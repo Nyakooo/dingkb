@@ -22,9 +22,16 @@ func platformDocuments() string { p, _ := os.UserHomeDir(); return filepath.Join
 func dingTalkDirs() []string {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
-		return []string{filepath.Join(home, "Library", "Application Support", "DingTalkMac"), filepath.Join(home, "Library", "Application Support", "DingTalk")}
+		return macDingTalkDirs(home)
 	}
 	return []string{filepath.Join(home, ".config", "DingTalk"), filepath.Join(home, ".local", "share", "DingTalk")}
+}
+func macDingTalkDirs(home string) []string {
+	return []string{
+		filepath.Join(home, "Library", "Application Support", "DingTalkMac"),
+		filepath.Join(home, "Library", "Application Support", "DingTalk"),
+		filepath.Join(home, "Library", "Containers", "5ZSL2CJU2T.com.dingtalk.mac", "Data", "Library", "Application Support", "DingTalkMac"),
+	}
 }
 func detachWorker(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
 func openBrowser(url string) {

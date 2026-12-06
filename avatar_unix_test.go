@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package main
 
 import (
@@ -6,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestLinuxAvatarURLsFromLog(t *testing.T) {
+func TestUnixAvatarURLsFromLog(t *testing.T) {
 	root := t.TempDir()
 	account := filepath.Join(root, "account_v3")
 	if err := os.MkdirAll(filepath.Join(root, "log"), 0700); err != nil {

@@ -26,3 +26,18 @@ func TestPlatformPaths(t *testing.T) {
 		t.Fatal("no discovery paths")
 	}
 }
+
+func TestMacDingTalkDirectories(t *testing.T) {
+	home := t.TempDir()
+	dirs := macDingTalkDirs(home)
+	want := filepath.Join(home, "Library", "Containers", "5ZSL2CJU2T.com.dingtalk.mac", "Data", "Library", "Application Support", "DingTalkMac")
+	found := false
+	for _, dir := range dirs {
+		if dir == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing macOS sandbox path: %v", dirs)
+	}
+}
