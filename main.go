@@ -13,6 +13,8 @@ func main() {
 		switch os.Args[1] {
 		case "web":
 			err = runWeb()
+		case "mcp":
+			err = runMCPStdio()
 		case "start":
 			err = startWorker()
 		case "stop":
@@ -24,7 +26,7 @@ func main() {
 		case "_worker":
 			err = worker()
 		default:
-			err = fmt.Errorf("用法: dingkb [start|status|stop|sync|web]")
+			err = fmt.Errorf("用法: dingkb [start|status|stop|sync|web|mcp]")
 		}
 	}
 	if err != nil {

@@ -2,7 +2,7 @@
 (() => {
   const $ = s => document.querySelector(s);
   const panel = $('#admin'), content = $('#content'), title = $('#title'), footer = $('.main-footer'), btn = $('#admin-btn');
-  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, wasCompressing = false, compressActive = false;
+  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, serviceInfo = null, tokenVisible = false, wasCompressing = false, compressActive = false;
   let switchTab = () => {};
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n };
   const typingTarget = t => !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
@@ -107,9 +107,10 @@
     formCard.append(formTitle, form);
 
     grid.append(statusCard, formCard);
+    const servicePanel = buildServicePanel();
     const tabs = el('div', 'admin-tabs'); tabs.setAttribute('role', 'tablist');
-    const resPanel = el('div', 'admin-tab-panel'), opsPanel = el('div', 'admin-tab-panel');
-    resPanel.id = 'panel-resource'; opsPanel.id = 'panel-ops';
+    const resPanel = el('div', 'admin-tab-panel'), opsPanel = el('div', 'admin-tab-panel'), svcPanel = el('div', 'admin-tab-panel');
+    resPanel.id = 'panel-resource'; opsPanel.id = 'panel-ops'; svcPanel.id = 'panel-service';
     switchTab = name => {
       for (const b of tabs.children) {
         const on = b.dataset.tab === name;
@@ -118,18 +119,367 @@
       }
       resPanel.hidden = name !== 'resource';
       opsPanel.hidden = name !== 'ops';
+      svcPanel.hidden = name !== 'service';
+      if (name === 'service') loadServiceInfo();
     };
-    for (const [name, text, key] of [['resource', '资源占用', 'R'], ['ops', '后台管理', 'B']]) {
+    for (const [name, text, key] of [['resource', '资源占用', 'R'], ['ops', '后台管理', 'B'], ['service', '开放服务', 'A']]) {
       const b = el('button', 'admin-tab', text);
       b.type = 'button'; b.dataset.tab = name; b.setAttribute('role', 'tab'); b.setAttribute('aria-keyshortcuts', key);
       b.append(keyHint(key, 'tab-key'));
       b.addEventListener('click', () => switchTab(name));
       tabs.append(b);
     }
-    resPanel.append(resourceCard); opsPanel.append(grid);
+    resPanel.append(resourceCard); opsPanel.append(grid); svcPanel.append(servicePanel);
     switchTab('ops');
-    box.append(head, tabs, resPanel, opsPanel, el('p', 'admin-note', '提示：停止后台会在当前同步完成后退出；修改文档路径或同步间隔后，需要重启后台才会生效。钉钉账号目录与 UID 由程序自动获取，仅供查看。网页仅监听 127.0.0.1，不接受外部访问。'));
+    box.append(head, tabs, resPanel, opsPanel, svcPanel, el('p', 'admin-note', '提示：停止后台会在当前同步完成后退出；修改文档路径或同步间隔后，需要重启后台才会生效。钉钉账号目录与 UID 由程序自动获取，仅供查看。开放服务仅监听本机环回地址（127.0.0.1），外部调用需携带 Bearer Token。'));
     panel.append(box);
+  }
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      note('已复制' + (label || '内容'));
+    } catch {
+      note('复制失败，请手动选择复制', true);
+    }
+  }
+  function buildServicePanel() {
+    const wrap = el('div', 'service-wrap');
+
+    const infoCard = el('article', 'card service-card');
+    const infoHead = el('div', 'resource-head');
+    const infoTitle = el('div');
+    infoTitle.append(el('h3', '', '对外开放服务（RESTful & MCP）'), el('p', 'resource-sub', '由常驻后台进程（dingkb start）提供，关闭网页后依然可用；支持外部脚本、Agent 或 MCP 客户端按条件检索本地聊天记录。'));
+    const infoStat = el('span', 'service-stat', ''); infoStat.id = 'svc-stat';
+    infoHead.append(infoTitle, infoStat);
+    const metaBox = el('div', 'service-meta'); metaBox.id = 'svc-meta';
+    const quickCopy = el('div', 'actions service-copy-row'); quickCopy.id = 'svc-copy-row';
+    const refGrid = el('div', 'service-ref-grid'); refGrid.id = 'svc-ref-grid';
+    infoCard.append(infoHead, metaBox, quickCopy, refGrid);
+
+    const playCard = el('article', 'card service-playground');
+    const playHead = el('div', 'resource-head');
+    const playTitle = el('div');
+    playTitle.append(el('h3', '', '在线调用与过滤调试'), el('p', 'resource-sub', '直接测试 RESTful 接口或 MCP JSON-RPC 工具，支持按人、群组、时间范围与关键词筛选。'));
+    playHead.append(playTitle);
+
+    const form = el('form', 'svc-form'); form.id = 'svc-play-form';
+    const topRow = el('div', 'svc-grid-3');
+    const modeSel = field('查询场景', 'scene', 'select', [
+      ['person', '获取某人近期聊天'],
+      ['group', '获取群组近期聊天'],
+      ['messages', '多条件消息查询'],
+      ['conversations', '会话列表查询'],
+    ]);
+    const protoSel = field('调用协议', 'proto', 'select', [
+      ['rest', 'RESTful (GET /api/v1/...)'],
+      ['mcp', 'MCP (POST /mcp JSON-RPC)'],
+    ]);
+    const sinceSel = field('时间范围 (since)', 'since', 'select', [
+      ['', '不限时间（按最新返回）'],
+      ['24h', '最近 24 小时 (24h)'],
+      ['7d', '最近 7 天 (7d)'],
+      ['30d', '最近 30 天 (30d)'],
+    ]);
+    sinceSel.querySelector('select').value = '';
+    topRow.append(modeSel, protoSel, sinceSel);
+
+    const filterRow = el('div', 'svc-grid-4');
+    const targetF = field('人名 / 群名 / 会话名', 'target', 'text', { placeholder: '例如：张三 或 项目群' });
+    targetF.querySelector('input').required = false;
+    const senderF = field('发送人 (可选)', 'sender', 'text', { placeholder: '按发送人过滤' });
+    senderF.querySelector('input').required = false;
+    const queryF = field('关键词 q (可选)', 'q', 'text', { placeholder: '支持正文搜索' });
+    queryF.querySelector('input').required = false;
+    const scopeF = field('范围 / 类型', 'scope', 'select', [
+      ['all', '全部'],
+      ['direct', '仅单聊'],
+      ['group', '仅群聊'],
+    ]);
+    filterRow.append(targetF, senderF, queryF, scopeF);
+
+    const optRow = el('div', 'svc-grid-3');
+    const limitF = field('返回条数 (limit)', 'limit', 'number', { min: '1', max: '200', value: '20' });
+    const orderF = field('排序 (order)', 'order', 'select', [
+      ['desc', '最新在前 (desc)'],
+      ['asc', '时间正序 (asc)'],
+    ]);
+    const previewWrap = el('div', 'field');
+    previewWrap.append(el('span', '', '请求预览'));
+    const previewEl = el('code', 'svc-preview', ''); previewEl.id = 'svc-preview';
+    previewWrap.append(previewEl);
+    optRow.append(limitF, orderF, previewWrap);
+
+    const actRow = el('div', 'svc-actions');
+    const runBtn = el('button', 'btn primary', '发送调用'); runBtn.type = 'submit';
+    const copyResBtn = el('button', 'btn', '复制响应 JSON'); copyResBtn.type = 'button';
+    const metaOut = el('span', 'svc-out-meta', ''); metaOut.id = 'svc-out-meta';
+    actRow.append(runBtn, copyResBtn, metaOut);
+
+    const outBox = el('pre', 'svc-output', '点击“发送调用”查看接口返回结果…'); outBox.id = 'svc-output';
+
+    const buildReq = () => {
+      const f = form.elements;
+      const scene = f.scene.value, proto = f.proto.value, target = f.target.value.trim(),
+        sender = f.sender.value.trim(), q = f.q.value.trim(), since = f.since.value,
+        scope = f.scope.value, limit = Number(f.limit.value) || 20, order = f.order.value;
+      if (proto === 'mcp') {
+        const toolMap = {
+          person: 'get_person_recent_messages',
+          group: 'get_group_recent_messages',
+          messages: 'query_messages',
+          conversations: 'list_conversations',
+        };
+        const args = { limit };
+        if (scene === 'person') {
+          if (target) args.name = target;
+          if (scope && scope !== 'all') args.scope = scope;
+          if (since) args.since = since;
+          if (q) args.q = q;
+          args.order = order;
+        } else if (scene === 'group') {
+          if (target) args.name = target;
+          if (sender) args.sender = sender;
+          if (since) args.since = since;
+          if (q) args.q = q;
+          args.order = order;
+        } else if (scene === 'messages') {
+          if (target) args.conversation = target;
+          if (sender) args.sender = sender;
+          if (scope && scope !== 'all') args.kind = scope;
+          if (since) args.since = since;
+          if (q) args.q = q;
+          args.order = order;
+        } else {
+          if (scope && scope !== 'all') args.kind = scope;
+          if (target || q) args.q = target || q;
+        }
+        const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: toolMap[scene], arguments: args } };
+        return { method: 'POST', url: '/mcp', body, label: 'POST /mcp · ' + toolMap[scene] };
+      }
+      const p = new URLSearchParams();
+      p.set('limit', String(limit));
+      let path = '/api/v1/messages';
+      if (scene === 'person') {
+        path = '/api/v1/person/recent';
+        if (target) p.set('name', target);
+        if (scope && scope !== 'all') p.set('scope', scope);
+        if (since) p.set('since', since);
+        if (q) p.set('q', q);
+        p.set('order', order);
+      } else if (scene === 'group') {
+        path = '/api/v1/group/recent';
+        if (target) p.set('name', target);
+        if (sender) p.set('sender', sender);
+        if (since) p.set('since', since);
+        if (q) p.set('q', q);
+        p.set('order', order);
+      } else if (scene === 'conversations') {
+        path = '/api/v1/conversations';
+        if (scope && scope !== 'all') p.set('kind', scope);
+        if (target || q) p.set('q', target || q);
+      } else {
+        if (target) p.set('conversation', target);
+        if (sender) p.set('sender', sender);
+        if (scope && scope !== 'all') p.set('kind', scope);
+        if (since) p.set('since', since);
+        if (q) p.set('q', q);
+        p.set('order', order);
+      }
+      const url = path + '?' + p.toString();
+      return { method: 'GET', url, label: 'GET ' + url };
+    };
+    const syncSceneUI = () => {
+      const f = form.elements, sc = f.scene.value;
+      const tLabel = targetF.querySelector('span');
+      if (sc === 'person') {
+        tLabel.textContent = '联系人姓名（必填）';
+        f.target.placeholder = '例如：张三、李四';
+      } else if (sc === 'group') {
+        tLabel.textContent = '群名称（必填）';
+        f.target.placeholder = '例如：项目群、产品群';
+      } else if (sc === 'conversations') {
+        tLabel.textContent = '会话名关键词（可选）';
+        f.target.placeholder = '按群名或联系人名筛选';
+      } else {
+        tLabel.textContent = '会话名称（可选）';
+        f.target.placeholder = '留空表示全库搜索';
+      }
+      f.sender.disabled = (sc === 'person' || sc === 'conversations');
+      f.scope.disabled = (sc === 'group');
+      f.since.disabled = (sc === 'conversations');
+      f.order.disabled = (sc === 'conversations');
+      f.q.disabled = (sc === 'conversations');
+    };
+    const syncPreview = () => { syncSceneUI(); previewEl.textContent = buildReq().label };
+    form.addEventListener('input', syncPreview);
+    form.addEventListener('change', syncPreview);
+    copyResBtn.addEventListener('click', () => copyText(outBox.textContent, '响应结果'));
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const req = buildReq();
+      runBtn.disabled = true;
+      metaOut.textContent = '请求中…';
+      const t0 = performance.now();
+      try {
+        const r = await fetch('/api/admin/service/call', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method: req.method, path: req.url, body: req.body }),
+        });
+        const ms = Math.round(performance.now() - t0);
+        const text = await r.text();
+        let pretty = text;
+        try { pretty = JSON.stringify(JSON.parse(text), null, 2) } catch {}
+        outBox.textContent = pretty;
+        metaOut.textContent = `HTTP ${r.status} · ${ms} ms`;
+        metaOut.classList.toggle('bad', !r.ok);
+      } catch (err) {
+        outBox.textContent = String(err.message || err);
+        metaOut.textContent = '请求失败';
+        metaOut.classList.add('bad');
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+
+    form.append(topRow, filterRow, optRow, actRow, outBox);
+    playCard.append(playHead, form);
+    wrap.append(infoCard, playCard);
+    syncPreview();
+    return wrap;
+  }
+  async function loadServiceInfo() {
+    try {
+      const r = await fetch('/api/admin/service');
+      if (!r.ok) return;
+      serviceInfo = await r.json();
+      renderServiceInfo();
+    } catch {}
+  }
+  function renderServiceInfo() {
+    const s = serviceInfo; if (!s) return;
+    const stat = $('#svc-stat');
+    if (stat) {
+      stat.textContent = (s.running ? '● 后台服务在线 · ' : '○ 后台未运行 · ') + `${s.conversations || 0} 个会话 · ${s.messages || 0} 条消息`;
+      stat.classList.toggle('status-ok', !!s.running);
+      stat.classList.toggle('status-bad', !s.running);
+    }
+    const meta = $('#svc-meta');
+    if (meta) {
+      meta.replaceChildren();
+      const masked = s.token ? (tokenVisible ? s.token : s.token.slice(0, 6) + '••••••••••••' + s.token.slice(-4)) : '未启用';
+      const rows = [
+        ['RESTful 地址', s.rest_base, s.rest_base],
+        ['参数规范', s.schema_url || (s.rest_base + '/schema'), s.schema_url || (s.rest_base + '/schema')],
+        ['MCP (HTTP)', s.mcp_url, s.mcp_url],
+        ['MCP (Stdio)', s.mcp_stdio_cmd, s.mcp_stdio_cmd],
+        ['API Token', masked, s.token || '', true],
+      ];
+      for (const [label, show, raw, isToken] of rows) {
+        const row = el('div', 'svc-meta-row');
+        row.append(el('span', 'svc-meta-label', label), el('code', 'svc-meta-val', show));
+        const ops = el('span', 'svc-meta-ops');
+        if (isToken && raw) {
+          const toggle = el('button', 'disk-compress', tokenVisible ? '隐藏' : '显示');
+          toggle.type = 'button';
+          toggle.addEventListener('click', () => { tokenVisible = !tokenVisible; renderServiceInfo() });
+          ops.append(toggle);
+        }
+        if (raw) {
+          const cp = el('button', 'disk-compress', '复制');
+          cp.type = 'button';
+          cp.addEventListener('click', () => copyText(raw, label));
+          ops.append(cp);
+        }
+        row.append(ops);
+        meta.append(row);
+      }
+    }
+    const copyRow = $('#svc-copy-row');
+    if (copyRow) {
+      copyRow.replaceChildren();
+      const tok = s.token || '<TOKEN>';
+      const curlCmd = `curl -H "Authorization: Bearer ${tok}" "${s.rest_base}/person/recent?name=张三&limit=20"`;
+      const mcpHttpCfg = JSON.stringify({
+        mcpServers: {
+          dingkb: {
+            url: s.mcp_url,
+            headers: { Authorization: `Bearer ${tok}` },
+          },
+        },
+      }, null, 2);
+      const mcpStdioCfg = JSON.stringify({
+        mcpServers: {
+          dingkb: {
+            command: 'dingkb',
+            args: ['mcp'],
+          },
+        },
+      }, null, 2);
+      for (const [label, payload] of [
+        ['复制 cURL 示例', curlCmd],
+        ['复制 MCP HTTP 配置', mcpHttpCfg],
+        ['复制 MCP Stdio 配置', mcpStdioCfg],
+      ]) {
+        const b = el('button', 'btn', label); b.type = 'button';
+        b.addEventListener('click', () => copyText(payload, label.replace('复制 ', '')));
+        copyRow.append(b);
+      }
+    }
+    const refGrid = $('#svc-ref-grid');
+    if (refGrid) {
+      refGrid.replaceChildren();
+      const left = el('div', 'svc-ref-col');
+      left.append(el('div', 'resource-label', 'RESTFUL 端点（点击展开参数说明）'));
+      for (const ep of (s.endpoints || [])) {
+        const det = el('details', 'svc-ref-item');
+        const sum = el('summary', 'svc-ref-sum');
+        sum.append(el('span', 'svc-method', ep.method), el('code', 'svc-path', ep.path), el('span', 'svc-desc', ep.desc));
+        det.append(sum);
+        if (ep.params && ep.params.length) {
+          const list = el('div', 'svc-params');
+          for (const p of ep.params) {
+            const row = el('div', 'svc-param-row');
+            const head = el('span', 'svc-param-name');
+            head.append(el('code', '', p.name));
+            if (p.required) head.append(el('em', 'svc-req', '必填'));
+            const meta = [p.type];
+            if (p.default) meta.push('默认 ' + p.default);
+            if (p.enum && p.enum.length) meta.push('可选: ' + p.enum.join(' | '));
+            row.append(head, el('span', 'svc-param-meta', meta.join(' · ')), el('span', 'svc-param-desc', p.desc));
+            list.append(row);
+          }
+          det.append(list);
+        }
+        left.append(det);
+      }
+      const right = el('div', 'svc-ref-col');
+      right.append(el('div', 'resource-label', 'MCP TOOLS（客户端自动读取 Schema）'));
+      for (const t of (s.mcp_tools || [])) {
+        const det = el('details', 'svc-ref-item');
+        const sum = el('summary', 'svc-ref-sum');
+        sum.append(el('code', 'svc-path', t.name), el('span', 'svc-desc', t.description));
+        det.append(sum);
+        const props = (t.inputSchema && t.inputSchema.properties) || {};
+        const entries = Object.entries(props);
+        if (entries.length) {
+          const list = el('div', 'svc-params');
+          for (const [pname, pdef] of entries) {
+            const row = el('div', 'svc-param-row');
+            const head = el('span', 'svc-param-name');
+            head.append(el('code', '', pname));
+            const meta = [pdef.type || 'any'];
+            if (pdef.default !== undefined) meta.push('默认 ' + String(pdef.default));
+            if (Array.isArray(pdef.enum)) meta.push('可选: ' + pdef.enum.join(' | '));
+            row.append(head, el('span', 'svc-param-meta', meta.join(' · ')), el('span', 'svc-param-desc', pdef.description || ''));
+            list.append(row);
+          }
+          det.append(list);
+        }
+        right.append(det);
+      }
+      refGrid.append(left, right);
+    }
   }
   function fmtBytes(n) {
     n = Number(n) || 0;
@@ -442,7 +792,7 @@
     }
     if (e.ctrlKey || e.metaKey || e.altKey || typingTarget(e.target)) return;
     const k = e.key.toLowerCase();
-    if (k === 'r' || k === 'b') { e.preventDefault(); switchTab(k === 'r' ? 'resource' : 'ops'); return }
+    if (k === 'r' || k === 'b' || k === 'a') { e.preventDefault(); switchTab(k === 'r' ? 'resource' : k === 'a' ? 'service' : 'ops'); return }
     const action = { s: 'start', t: 'stop', y: 'sync' }[k];
     if (!action) return;
     const actionBtn = panel.querySelector('button[data-action="' + action + '"]');

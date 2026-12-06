@@ -50,13 +50,47 @@ type messagePage struct {
 func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	q = strings.TrimSpace(q)
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	query := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1) WHERE ?='' OR c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
-	args := []any{q, pattern, pattern}
-	if utf8.RuneCountInString(q) >= 3 {
-		query = `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1) WHERE c.name LIKE ? ESCAPE '\' OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY c.latest DESC,c.id`
-		args = []any{pattern, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern}
+	baseSelect := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1)`
+	query := baseSelect + ` ORDER BY c.latest DESC,c.id`
+	var args []any
+	if q != "" {
+		senderCond := `m.sender LIKE ? ESCAPE '\'`
+		if uid != "" {
+			senderCond = `(m.sender LIKE ? ESCAPE '\' AND (c.kind='群聊' OR m.sender_id<>?))`
+		}
+		rankExpr := `CASE WHEN c.name LIKE ? ESCAPE '\' THEN 0 WHEN EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) THEN 1 ELSE 2 END`
+		if utf8.RuneCountInString(q) >= 3 {
+			ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+			query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
+			if uid != "" {
+				args = []any{pattern, pattern, uid, ftsTerm, pattern, pattern, pattern, uid}
+			} else {
+				args = []any{pattern, pattern, ftsTerm, pattern, pattern, pattern}
+			}
+		} else {
+			query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND (` + senderCond + ` OR m.body LIKE ? ESCAPE '\')) ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
+			if uid != "" {
+				args = []any{pattern, pattern, uid, pattern, pattern, pattern, uid}
+			} else {
+				args = []any{pattern, pattern, pattern, pattern, pattern}
+			}
+		}
 	}
 	rows, e := db.Query(query, args...)
+	if e != nil && utf8.RuneCountInString(q) >= 3 {
+		// 特殊字符可能导致 FTS 语法错误，回退到 LIKE。
+		senderCond := `m.sender LIKE ? ESCAPE '\'`
+		if uid != "" {
+			senderCond = `(m.sender LIKE ? ESCAPE '\' AND (c.kind='群聊' OR m.sender_id<>?))`
+		}
+		rankExpr := `CASE WHEN c.name LIKE ? ESCAPE '\' THEN 0 WHEN EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) THEN 1 ELSE 2 END`
+		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND (` + senderCond + ` OR m.body LIKE ? ESCAPE '\')) ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
+		if uid != "" {
+			rows, e = db.Query(query, pattern, pattern, uid, pattern, pattern, pattern, uid)
+		} else {
+			rows, e = db.Query(query, pattern, pattern, pattern, pattern, pattern)
+		}
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -133,12 +167,12 @@ func sqlSearchMessages(db *sql.DB, id, q string, limit int) ([]searchMatch, erro
 		limit = 500
 	}
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	likeQuery := `SELECT key,timestamp FROM messages WHERE conversation_id=? AND body LIKE ? ESCAPE '\' ORDER BY timestamp,key LIMIT ?`
-	likeArgs := []any{id, pattern, limit}
+	likeQuery := `SELECT key,timestamp FROM messages WHERE conversation_id=? AND (body LIKE ? ESCAPE '\' OR sender LIKE ? ESCAPE '\') ORDER BY timestamp,key LIMIT ?`
+	likeArgs := []any{id, pattern, pattern, limit}
 	query, args := likeQuery, likeArgs
 	if utf8.RuneCountInString(q) >= 3 {
-		query = `SELECT m.key,m.timestamp FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE m.conversation_id=? AND messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\' ORDER BY m.timestamp,m.key LIMIT ?`
-		args = []any{id, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern, limit}
+		query = `SELECT key,timestamp FROM messages WHERE conversation_id=? AND (sender LIKE ? ESCAPE '\' OR rowid IN (SELECT f.rowid FROM messages_fts f WHERE messages_fts MATCH ?) AND body LIKE ? ESCAPE '\') ORDER BY timestamp,key LIMIT ?`
+		args = []any{id, pattern, `"` + strings.ReplaceAll(q, `"`, `""`) + `"`, pattern, limit}
 	}
 	rows, e := db.Query(query, args...)
 	if e != nil && len(args) > len(likeArgs) {
@@ -245,6 +279,10 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 	return out, nil
 }
 func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
+	return webHandlerWithToken(root, db, uid, "")
+}
+
+func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -348,6 +386,7 @@ func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 	mux.HandleFunc("/api/admin/metrics", adminMetricsHandler)
 	mux.HandleFunc("/api/admin/config", adminSave)
 	mux.HandleFunc("/api/admin/action", adminAction)
+	registerWebServiceAdminRoutes(mux, db, token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, e := net.SplitHostPort(r.Host)
 		if e != nil || host != "127.0.0.1" {
@@ -355,7 +394,7 @@ func webHandler(root *os.Root, db *sql.DB, uid string) http.Handler {
 			return
 		}
 		if r.Method == "POST" {
-			if r.URL.Path != "/api/admin/config" && r.URL.Path != "/api/admin/action" {
+			if r.URL.Path != "/api/admin/config" && r.URL.Path != "/api/admin/action" && r.URL.Path != "/api/admin/service/call" {
 				http.Error(w, "method not allowed", 405)
 				return
 			}
@@ -382,6 +421,11 @@ func runWeb() error {
 	if e != nil {
 		return e
 	}
+	if c.Token == "" {
+		if e = saveConfig(&c); e != nil {
+			return e
+		}
+	}
 	db, e := openStore(c.Root)
 	if e != nil {
 		return e
@@ -405,5 +449,5 @@ func runWeb() error {
 	fmt.Println("本地聊天页面已启动，按 Ctrl+C 关闭。若浏览器未打开，请复制以下地址：")
 	fmt.Println(url)
 	openBrowser(url)
-	return http.Serve(listener, webHandler(root, db, c.UID))
+	return http.Serve(listener, webHandlerWithToken(root, db, c.UID, c.Token))
 }

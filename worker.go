@@ -281,6 +281,10 @@ func worker() error {
 			w.WriteHeader(200)
 		}
 	})
+	if serviceDB, err := openStore(c.Root); err == nil {
+		defer serviceDB.Close()
+		registerWorkerServiceRoutes(mux, serviceDB, c.Token)
+	}
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 3 * time.Second}
 	go server.Serve(listener)
 	defer server.Close()

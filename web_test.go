@@ -310,3 +310,63 @@ func TestFTSAvailability(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestSearchByGroupAndSenderName(t *testing.T) {
+	db, e := openStore(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	for _, s := range []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?)`, []any{"dm1", "张三", "单聊", 100}},
+		{`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?)`, []any{"grp1", "示例项目群", "群聊", 200}},
+		{`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?)`, []any{"dm2", "李四", "单聊", 300}},
+		{`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES(?,?,?,?,?)`, []any{"k1", "dm1", "张三", 100, "你好"}},
+		{`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES(?,?,?,?,?)`, []any{"k2", "grp1", "张三(小张)", 200, "今天任务完成"}},
+		{`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES(?,?,?,?,?)`, []any{"k3", "dm2", "李四", 300, "待会找张三确认一下"}},
+	} {
+		if _, e = db.Exec(s.q, s.args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// 搜人名：优先返回会话名匹配（dm1），其次发过言的群（grp1），最后正文提及（dm2）
+	got, e := sqlConversations(db, "", "张三")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(got) != 3 || got[0].ID != "dm1" || got[1].ID != "grp1" || got[2].ID != "dm2" {
+		t.Fatalf("按人名搜索顺序或结果异常: %+v", got)
+	}
+	// 搜群名
+	got, e = sqlConversations(db, "", "示例项目")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(got) != 1 || got[0].ID != "grp1" {
+		t.Fatalf("按群名搜索异常: %+v", got)
+	}
+	// 会话内按发送人搜索
+	matches, e := sqlSearchMessages(db, "grp1", "张三", 10)
+	if e != nil || len(matches) != 1 || matches[0].Key != "k2" {
+		t.Fatalf("会话内按发送人搜索失败: %+v %v", matches, e)
+	}
+	// 传入当前登录账号 UID 时，搜索自己名字不应把无关单聊带出来
+	if _, e = db.Exec(`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,?,?)`, "dm3", "系统通知", "单聊", 400); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec(`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body) VALUES(?,?,?,?,?,?)`, "k4", "dm3", "张三", "999", 400, "知道了"); e != nil {
+		t.Fatal(e)
+	}
+	got, e = sqlConversations(db, "999", "张三")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, c := range got {
+		if c.ID == "dm3" {
+			t.Fatalf("搜索自己名字不应匹配无关单聊 dm3: %+v", got)
+		}
+	}
+}
