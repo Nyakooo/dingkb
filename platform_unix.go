@@ -34,6 +34,19 @@ func macDingTalkDirs(home string) []string {
 	}
 }
 func detachWorker(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
+
+func startDetachedWorker(exe string, stderr *os.File) error {
+	cmd := exec.Command(exe, "_worker")
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = stderr
+	detachWorker(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
+}
 func openBrowser(url string) {
 	name := "xdg-open"
 	if runtime.GOOS == "darwin" {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,10 +45,11 @@ func TestAvatarFileByMedia(t *testing.T) {
 }
 
 func TestAvatarMediaURL(t *testing.T) {
-	// Encoded metadata ends with two MessagePack uint16 dimensions.
-	id := "@lADPEj_RiGhUdKjNC9TNC9A"
-	got := avatarMediaURLs(id)
-	if len(got) != 2 || got[0] != "https://down-cdn.dingtalk.com/media/lADPEj_RiGhUdKjNC9TNC9A_3024_3028.jpg" {
+	// 使用人工合成的占位字节 + 两个 MessagePack uint16 尺寸（height=480, width=640）。
+	rawID := base64.RawURLEncoding.EncodeToString([]byte{0x00, 0x00, 0xcd, 0x01, 0xe0, 0xcd, 0x02, 0x80})
+	got := avatarMediaURLs("@" + rawID)
+	want := "https://down-cdn.dingtalk.com/media/" + rawID + "_640_480.jpg"
+	if len(got) != 2 || got[0] != want {
 		t.Fatalf("unexpected URLs: %v", got)
 	}
 	if len(avatarMediaURLs("@../../bad")) != 0 {

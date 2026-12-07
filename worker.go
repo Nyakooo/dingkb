@@ -8,9 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -181,6 +180,59 @@ func printStartBanner(c config, st status, alreadyRunning bool) {
 	fmt.Printf("  同步周期：每 %d 分钟\n", c.Minutes)
 	fmt.Println("提示：运行 dingkb web 可随时打开网页，dingkb stop 停止全部后台服务。")
 }
+const workerLogMaxBytes = 2 << 20
+
+func workerLogPath() string {
+	return filepath.Join(configDir(), "worker.log")
+}
+
+func openWorkerLog() *os.File {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil
+	}
+	p := workerLogPath()
+	flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(p); err == nil && info.Size() > workerLogMaxBytes {
+		flag = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(p, flag, 0600)
+	if err != nil {
+		return nil
+	}
+	return f
+}
+
+func logWorker(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "%s [worker pid=%d] "+format+"\n", append([]any{time.Now().Format(time.RFC3339), os.Getpid()}, args...)...)
+}
+
+func safeSyncOnceProgress(ctx context.Context, c config, progress func(string, int, int)) (n int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logWorker("同步任务发生 panic: %v\n%s", r, debug.Stack())
+			err = fmt.Errorf("同步内部异常: %v", r)
+		}
+	}()
+	return syncOnceProgress(ctx, c, progress)
+}
+
+func safeRunCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, target string) {
+	defer func() {
+		if r := recover(); r != nil {
+			logWorker("压缩任务发生 panic: %v\n%s", r, debug.Stack())
+			mu.Lock()
+			st.Compressing = false
+			st.Phase = "压缩失败"
+			st.LastError = fmt.Sprintf("压缩内部异常: %v", r)
+			snapshot := *st
+			mu.Unlock()
+			_ = atomicJSON(filepath.Join(configDir(), "status.json"), snapshot)
+		}
+	}()
+	runCompression(ctx, c, mu, st, target)
+}
+
 func startWorker() error {
 	return startWorkerOutput(true)
 }
@@ -204,12 +256,13 @@ func startWorkerOutput(output bool) error {
 	if e != nil {
 		return e
 	}
-	cmd := exec.Command(exe, "_worker")
-	detachWorker(cmd)
-	if e = cmd.Start(); e != nil {
+	logFile := openWorkerLog()
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	if e = startDetachedWorker(exe, logFile); e != nil {
 		return e
 	}
-	_ = cmd.Process.Release()
 	for i := 0; i < 40; i++ {
 		time.Sleep(100 * time.Millisecond)
 		if callWorker("ping") == nil {
@@ -220,21 +273,31 @@ func startWorkerOutput(output bool) error {
 			return nil
 		}
 	}
-	return errors.New("后台进程启动失败，请检查端口 47639 或日志")
+	return fmt.Errorf("后台进程启动失败，请检查端口 47639 或日志 %s", workerLogPath())
 }
 func worker() error {
+	defer func() {
+		if r := recover(); r != nil {
+			logWorker("后台主循环发生未捕获 panic: %v\n%s", r, debug.Stack())
+			panic(r)
+		}
+	}()
 	c, e := loadConfig()
 	if e != nil {
+		logWorker("读取配置失败: %v", e)
 		return e
 	}
 	if c.Token == "" || c.Minutes < 1 {
+		logWorker("配置无效: token_empty=%v minutes=%d", c.Token == "", c.Minutes)
 		return errors.New("配置无效")
 	}
 	listener, e := net.Listen("tcp", address)
 	if e != nil {
+		logWorker("监听 %s 失败: %v", address, e)
 		return e
 	}
 	defer listener.Close()
+	logWorker("后台服务已启动 (version=%s, api=%s)", appVersion, address)
 	var mu sync.Mutex
 	st := status{Running: true}
 	if b, err := os.ReadFile(filepath.Join(configDir(), "status.json")); err == nil {
@@ -305,6 +368,7 @@ func worker() error {
 	})
 	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
 		if auth(w, r) {
+			logWorker("收到停止请求，准备退出")
 			stopOnce.Do(func() { close(done); cancel() })
 			w.WriteHeader(200)
 		}
@@ -349,6 +413,7 @@ func worker() error {
 	for {
 		select {
 		case <-done:
+			logWorker("后台服务已正常退出")
 			return nil
 		case <-timer.C:
 		case <-requests:
@@ -363,7 +428,7 @@ func worker() error {
 			mu.Lock()
 			compressCancel = ccancel
 			mu.Unlock()
-			runCompression(cctx, c, &mu, &st, target)
+			safeRunCompression(cctx, c, &mu, &st, target)
 			ccancel()
 			mu.Lock()
 			compressCancel = nil
@@ -378,7 +443,7 @@ func worker() error {
 		st.Phases = nil
 		tracker := phaseTracker{}
 		mu.Unlock()
-		n, e := syncOnceProgress(ctx, c, func(phase string, completed, total int) {
+		n, e := safeSyncOnceProgress(ctx, c, func(phase string, completed, total int) {
 			mu.Lock()
 			tracker.update(phase, completed, total)
 			st.Phase, st.Completed, st.Total = phase, completed, total
