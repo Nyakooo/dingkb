@@ -133,7 +133,12 @@ func fileHash(path string) ([32]byte, error) {
 	return sum, nil
 }
 func snapshot(c config, dir string) (string, error) {
-	source := filepath.Join(c.DataDir, "DBFiles", "dingtalk.db")
+	return snapshotDB(c, "dingtalk.db", dir)
+}
+
+// snapshotDB 对指定钉钉加密库及其 WAL 做一致性快照并解密到临时目录。
+func snapshotDB(c config, dbName, dir string) (string, error) {
+	source := filepath.Join(c.DataDir, "DBFiles", dbName)
 	walPath := source + "-wal"
 	before, e := fileHash(source)
 	if e != nil {

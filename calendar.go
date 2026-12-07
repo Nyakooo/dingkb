@@ -33,9 +33,9 @@ type calendarPoint struct {
 	calID   int64
 }
 
-const calendarMatchWindow = int64(3000)
+const calendarMatchWindow = int64(10000)
 
-// loadCalendarEvents 解密并读取钉钉日历库；不可用时返回 nil，不影响同步。
+// loadCalendarEvents 对钉钉日历库及其 WAL 做快照解密并读取；不可用时返回 nil，不影响同步。
 func loadCalendarEvents(c config) *calendarLookup {
 	if c.DataDir == "" || c.UID == "" {
 		return nil
@@ -44,6 +44,23 @@ func loadCalendarEvents(c config) *calendarLookup {
 	if _, e := os.Stat(source); e != nil {
 		return nil
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		dir, e := os.MkdirTemp("", "dingkb-calendar-*")
+		if e != nil {
+			return nil
+		}
+		out, e := snapshotDB(c, "calendar_v2.db", dir)
+		if e != nil {
+			os.RemoveAll(dir)
+			continue
+		}
+		lookup, e := loadCalendarFromDB(out)
+		os.RemoveAll(dir)
+		if e == nil {
+			return lookup
+		}
+	}
+	// WAL 快照不可用时退回仅解密主文件，避免影响已有日程解析。
 	dir, e := os.MkdirTemp("", "dingkb-calendar-*")
 	if e != nil {
 		return nil
@@ -66,7 +83,12 @@ func loadCalendarFromDB(path string) (*calendarLookup, error) {
 		return nil, e
 	}
 	u := url.URL{Scheme: "file", Opaque: filepath.ToSlash(abs)}
-	db, e := sql.Open("sqlite", u.String()+"?mode=ro")
+	// 当临时副本附带解密后的 -wal 文件时，必须以读写模式打开，SQLite 才会完整应用 WAL 帧。
+	dsn := u.String()
+	if _, err := os.Stat(abs + "-wal"); os.IsNotExist(err) {
+		dsn += "?mode=ro"
+	}
+	db, e := sql.Open("sqlite", dsn)
 	if e != nil {
 		return nil, e
 	}
