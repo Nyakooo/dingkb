@@ -32,31 +32,55 @@ func detachWorker(cmd *exec.Cmd) {
 	}
 }
 
+func redirectWorkerStderr(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd()))
+	os.Stderr = f
+}
+
 // startDetachedWorker 启动与父终端和父 Job 彻底脱离的后台进程。
-// 若宿主 Job 不允许 breakaway，自动降级为仅脱离控制台与进程组。
+// 优先使用 CREATE_BREAKAWAY_FROM_JOB 直接脱离；若父 Job 禁止 breakaway
+// （常见于 IDE 集成终端、Windows Terminal ConPTY 等），则通过系统 WMI 服务
+// (WmiPrvSE.exe) 拉起后台进程，彻底跳出父 Job Object；最后再兜底直接启动。
 func startDetachedWorker(exe string, stderr *os.File) error {
-	flagsList := []uint32{
-		winDetachedProcess | winCreateNewProcessGroup | winCreateBreakawayFromJob,
-		winDetachedProcess | winCreateNewProcessGroup,
+	if err := startWorkerWithFlags(exe, stderr, winDetachedProcess|winCreateNewProcessGroup|winCreateBreakawayFromJob); err == nil {
+		return nil
 	}
-	var lastErr error
-	for _, flags := range flagsList {
-		cmd := exec.Command(exe, "_worker")
-		cmd.Stdin = nil
-		cmd.Stdout = nil
-		cmd.Stderr = stderr
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: flags,
-		}
-		if err := cmd.Start(); err == nil {
-			_ = cmd.Process.Release()
-			return nil
-		} else {
-			lastErr = err
-		}
+	if err := startWorkerViaWMI(exe); err == nil {
+		return nil
 	}
-	return lastErr
+	return startWorkerWithFlags(exe, stderr, winDetachedProcess|winCreateNewProcessGroup)
+}
+
+func startWorkerWithFlags(exe string, stderr *os.File, flags uint32) error {
+	cmd := exec.Command(exe, "_worker")
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: flags,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
+}
+
+func startWorkerViaWMI(exe string) error {
+	const script = `$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ShowWindow=[uint16]0} -ClientOnly; ` +
+		`$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=('"' + $env:DINGKB_WORKER_EXE + '" _worker'); ProcessStartupInformation=$si}; ` +
+		`if ($res.ReturnValue -ne 0) { exit $res.ReturnValue }`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.Env = append(os.Environ(), "DINGKB_WORKER_EXE="+exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Run()
 }
 func openBrowser(url string) {
 	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)

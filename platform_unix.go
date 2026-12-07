@@ -35,6 +35,13 @@ func macDingTalkDirs(home string) []string {
 }
 func detachWorker(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
 
+func redirectWorkerStderr(f *os.File) {
+	if f == nil {
+		return
+	}
+	os.Stderr = f
+}
+
 func startDetachedWorker(exe string, stderr *os.File) error {
 	cmd := exec.Command(exe, "_worker")
 	cmd.Stdin = nil

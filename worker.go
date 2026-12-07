@@ -276,6 +276,10 @@ func startWorkerOutput(output bool) error {
 	return fmt.Errorf("后台进程启动失败，请检查端口 47639 或日志 %s", workerLogPath())
 }
 func worker() error {
+	if logFile := openWorkerLog(); logFile != nil {
+		redirectWorkerStderr(logFile)
+		defer logFile.Close()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			logWorker("后台主循环发生未捕获 panic: %v\n%s", r, debug.Stack())
@@ -297,7 +301,7 @@ func worker() error {
 		return e
 	}
 	defer listener.Close()
-	logWorker("后台服务已启动 (version=%s, api=%s)", appVersion, address)
+	logWorker("后台服务已启动 (version=%s, ppid=%d, api=%s)", appVersion, os.Getppid(), address)
 	var mu sync.Mutex
 	st := status{Running: true}
 	if b, err := os.ReadFile(filepath.Join(configDir(), "status.json")); err == nil {
