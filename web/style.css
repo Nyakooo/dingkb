@@ -208,7 +208,6 @@ input[type="search"]::-webkit-search-cancel-button, input[type="search"]::-webki
 .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; min-height: 280px; }
 .empty h2 { font-size: 19px; font-weight: 650; letter-spacing: -.3px; margin: 0 0 8px; color: var(--text-primary); }
 .empty p { color: var(--text-secondary); font-size: 13.5px; margin: 0; max-width: 360px; line-height: 1.65; }
-.empty-note { margin-top: 18px; color: var(--text-muted); font-size: 11.5px; background: var(--bg-chip); border: 1px solid var(--border-surface); border-radius: 20px; padding: 5px 14px; }
 
 .date-divider { display: flex; align-items: center; gap: 12px; color: var(--text-muted); font-size: 11.5px; margin: 18px 0 22px; font-variant-numeric: tabular-nums; }
 .date-divider::before, .date-divider::after { content: ''; flex: 1; height: 1px; background: var(--border-subtle); }
