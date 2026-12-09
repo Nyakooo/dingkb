@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -15,7 +17,7 @@ import (
 type item struct {
 	key, cid, title, sender, text, raw, attachments string
 	senderID                                        string
-	extension, reactions, atIDs                     string
+	extension, reactions, atIDs, replyTo            string
 	kind, creatorType                               int
 	notice                                          bool
 	timestamp                                       int64
@@ -113,8 +115,19 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		return nil, err
 	}
 	profileRows.Close()
+	midToKey := make(map[string]string, len(out))
 	for i := range out {
 		out[i].reactions = reactionJSON(out[i].extension, profiles)
+		if out[i].mid != nil {
+			midToKey[out[i].cid+"\x00"+fmt.Sprint(out[i].mid)] = out[i].key
+		}
+	}
+	for i := range out {
+		if srcMid := replySourceMid(out[i].extension); srcMid != "" {
+			if target := midToKey[out[i].cid+"\x00"+srcMid]; target != "" && target != out[i].key {
+				out[i].replyTo = target
+			}
+		}
 	}
 	if uid != "" {
 		for i := range out {
@@ -409,6 +422,17 @@ func uidKey(v any) string {
 	}
 }
 
+func replySourceMid(extension string) string {
+	if !strings.Contains(extension, "sourceMessageId") {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(extension), &m) != nil {
+		return ""
+	}
+	return stringField(m["sourceMessageId"])
+}
+
 // reactionJSON 从钉钉消息 extension 中提取表情回应摘要。
 func reactionJSON(extension string, profiles map[string]string) string {
 	if extension == "" {
@@ -481,6 +505,9 @@ var embeddedRemote = regexp.MustCompile(`!?\[([^\]]*)\]\((https://[^\s)]+)\)`)
 
 func mapValue(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 func attachments(x item) []attachment {
+	if x.kind == 102 {
+		return nil
+	}
 	var data map[string]any
 	_ = json.Unmarshal([]byte(x.raw), &data)
 	all := []any{}
@@ -529,10 +556,15 @@ func attachments(x item) []attachment {
 			seen[key] = true
 		}
 	}
-	if p := mapValue(data, "blurredPath"); p != "" {
-		out = append(out, attachment{name: filepath.Base(p), path: p})
+	if len(out) == 0 && len(x.images) == 0 {
+		if p := mapValue(data, "blurredPath"); p != "" {
+			out = append(out, attachment{name: filepath.Base(p), path: p, image: true})
+		}
 	}
-	out = append(out, x.images...)
+	out = append(out, dedupeImageAttachments(x.images)...)
+	if x.kind == 2 && len(out) > 1 {
+		out = []attachment{bestImageAttachment(out)}
+	}
 	for _, match := range embeddedRemote.FindAllStringSubmatch(x.text, -1) {
 		if _, err := allowedRemote(match[2]); err != nil {
 			continue
@@ -554,4 +586,82 @@ func attachments(x item) []attachment {
 		out = append(out, attachment{name: name, remote: match[2], image: strings.HasPrefix(match[0], "!")})
 	}
 	return out
+}
+
+var dingImageResizeSuffix = regexp.MustCompile(`_[0-9]+x[0-9]+[^/?]*$`)
+
+// imageCanonicalURL 去掉钉钉图片 URL 末尾的缩放后缀（如 _620x10000q90.webp）和查询参数，
+// 以便把同一张图片的不同分辨率缓存归并为同一组。
+func imageCanonicalURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	p := dingImageResizeSuffix.ReplaceAllString(u.Path, "")
+	return strings.ToLower(u.Host + p)
+}
+
+// dedupeImageAttachments 按规范化 URL 合并同一张图片的多份分辨率缓存，每张图只保留最清晰的一份。
+func dedupeImageAttachments(list []attachment) []attachment {
+	if len(list) <= 1 {
+		return list
+	}
+	var order []string
+	groups := map[string][]attachment{}
+	for i, a := range list {
+		key := imageCanonicalURL(a.remote)
+		if key == "" && a.path != "" {
+			key = "path:" + strings.ToLower(a.path)
+		}
+		if key == "" {
+			key = fmt.Sprintf("idx:%d", i)
+		}
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], a)
+	}
+	out := make([]attachment, 0, len(order))
+	for _, key := range order {
+		out = append(out, bestImageAttachment(groups[key]))
+	}
+	return out
+}
+
+// bestImageAttachment 从同一条图片消息的多个候选分辨率/缓存副本中挑出最清晰的一张。
+// 优先选择本机存在且体积最大的文件，其次选择带有远程下载地址的记录。
+func bestImageAttachment(list []attachment) attachment {
+	best := list[0]
+	bestExist, bestSize := fileStatSize(best.path)
+	for _, cur := range list[1:] {
+		curExist, curSize := fileStatSize(cur.path)
+		better := false
+		switch {
+		case curExist && !bestExist:
+			better = true
+		case curExist && bestExist:
+			better = curSize > bestSize
+		case !curExist && !bestExist:
+			better = cur.remote != "" && best.remote == ""
+		}
+		if better {
+			best, bestExist, bestSize = cur, curExist, curSize
+		}
+	}
+	return best
+}
+
+func fileStatSize(path string) (bool, int64) {
+	if path == "" || !filepath.IsAbs(path) || strings.HasPrefix(path, `\\`) {
+		return false, 0
+	}
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false, 0
+	}
+	return true, st.Size()
 }

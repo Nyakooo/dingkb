@@ -87,6 +87,36 @@
       field('文档路径', 'root', 'text', { placeholder: '例如 C:\\Users\\你\\Documents\\DingKB' }),
       field('同步间隔（分钟）', 'minutes', 'number', { min: '1', max: '1440' })
     );
+    const layoutField = el('div', 'field layout-field');
+    const layoutLabel = el('span', '', '聊天布局');
+    layoutLabel.id = 'chat-layout-label';
+    const layoutSwitch = el('div', 'theme-switch');
+    layoutSwitch.setAttribute('role', 'group');
+    layoutSwitch.setAttribute('aria-labelledby', 'chat-layout-label');
+    const layoutButtons = [];
+    const syncLayout = () => {
+      const cur = document.documentElement.dataset.chatLayout === 'left' ? 'left' : 'split';
+      for (const b of layoutButtons) {
+        const active = b.dataset.layout === cur;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+    };
+    for (const [val, text] of [['split', '左右分布'], ['left', '统一左对齐']]) {
+      const b = el('button', 'theme-btn', text);
+      b.type = 'button';
+      b.dataset.layout = val;
+      b.addEventListener('click', () => {
+        document.documentElement.dataset.chatLayout = val;
+        try { localStorage.setItem('dingkb-chat-layout', val); } catch {}
+        syncLayout();
+        note('聊天布局已切换，即时生效');
+      });
+      layoutButtons.push(b);
+      layoutSwitch.append(b);
+    }
+    syncLayout();
+    layoutField.append(layoutLabel, layoutSwitch);
     const roGroup = el('div', 'field-group');
     roGroup.append(el('div', 'field-group-title', '自动识别（只读）'));
     const roPair = el('div', 'field-row');
@@ -98,7 +128,7 @@
       field('钉钉账号目录', 'data_dir', 'text', { placeholder: '自动获取', readonly: 'readonly' }),
       roPair
     );
-    form.append(editRow, roGroup);
+    form.append(editRow, layoutField, roGroup);
     form.elements.version.disabled = true;
     const formActions = el('div', 'form-actions');
     const save = el('button', 'btn primary', '保存设置'); save.type = 'submit'; save.setAttribute('aria-keyshortcuts', 'Control+S');

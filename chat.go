@@ -127,6 +127,36 @@ func messageText(kind int, raw string, rowExtensions ...string) string {
 	switch kind {
 	case 1:
 		return get(data, "text")
+	case 102:
+		title := get(ext, "title")
+		if title == "" {
+			title = get(ext, "text")
+		}
+		if title == "" {
+			title = get(ext, "desc")
+		}
+		link := ""
+		if a, ok := data["attachments"].([]any); ok && len(a) > 0 {
+			if m, ok := a[0].(map[string]any); ok {
+				link = strings.TrimSpace(get(m, "url"))
+				if title == "" {
+					title = get(m, "title")
+				}
+			}
+		}
+		if link == "" {
+			link = strings.TrimSpace(get(ext, "source_url"))
+		}
+		if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+			label := strings.TrimSpace(title)
+			if label == "" {
+				label = link
+			}
+			return "[" + label + "](" + strings.ReplaceAll(link, ")", "%29") + ")"
+		}
+		if title != "" {
+			return plainTemplateText(title)
+		}
 	case 1200, 1201, 1202:
 		// 机器人消息可能将多个 Markdown 片段分别放在附件中。
 		var fragments []string

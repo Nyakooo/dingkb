@@ -65,6 +65,7 @@ func TestMessageTextTemplates(t *testing.T) {
 		{"模板通知", 2950, extString(map[string]any{"LastMessageI18n": marshal(map[string]string{"zh_CN": "审批通过", "en_US": "Approved"})}), "审批通过"},
 		{"模板换行", 2950, extString(map[string]any{"LastMessageI18n": marshal(map[string]string{"zh_CN": "第一行<br>第二行<br/>第三行"})}), "第一行\n第二行\n第三行"},
 		{"富文本换行", 1200, ext(map[string]any{"markdown": "**标题**<br>正文<br/>尾行"}), "**标题**\n正文\n尾行"},
+		{"分享链接卡片", 102, marshal(map[string]any{"attachments": []any{map[string]any{"url": "https://example.com/app", "extension": marshal(map[string]any{"title": "分享链接"})}}}), "[分享链接](https://example.com/app)"},
 		{"日程卡片", 2900, ext(map[string]any{"LastMessageI18n": map[string]any{"en_US": "[Calendar]"}}), "[Calendar]"},
 		{"文件", 500, ext(map[string]any{"f_name": "报告.zip"}), "[文件] 报告.zip"},
 		{"文件夹", 503, ext(map[string]any{"f_name": "资料"}), "[文件夹] 资料"},

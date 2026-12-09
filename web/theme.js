@@ -11,6 +11,12 @@
     document.documentElement.dataset.theme = mode === 'system' ? (system.matches ? 'dark' : 'light') : mode;
   }
   apply();
+  let chatLayout = 'split';
+  try {
+    const savedLayout = localStorage.getItem('dingkb-chat-layout');
+    if (savedLayout === 'left' || savedLayout === 'split') chatLayout = savedLayout;
+  } catch {}
+  document.documentElement.dataset.chatLayout = chatLayout;
   system.addEventListener('change', () => { if (mode === 'system') apply() });
   document.addEventListener('DOMContentLoaded', () => {
     const buttons = Array.from(document.querySelectorAll('#theme-switch [data-mode]'));

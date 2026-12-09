@@ -370,3 +370,37 @@ func TestSearchByGroupAndSenderName(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewBody(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "引用回复仅保留回复正文",
+			in:   "> ###### 张三\n> ![FromImage](https://example.com/a.jpg)\n\n---\n#### @张三 你空了看下",
+			want: "@张三 你空了看下",
+		},
+		{
+			name: "卡片标题与加粗去标签",
+			in:   "# <font color=#00cc33>demo-service-成功</font>  \n---  \n**服务名:** demo",
+			want: "demo-service-成功 服务名: demo",
+		},
+		{
+			name: "知识库通知链接保留标题",
+			in:   "张三 在群知识库中更新了文档 [需求池](https://example.com/doc)",
+			want: "张三 在群知识库中更新了文档 需求池",
+		},
+		{
+			name: "纯引用消息去掉尖括号与标题号",
+			in:   "> ###### 张三\n> 原始消息",
+			want: "张三 原始消息",
+		},
+	}
+	for _, tc := range cases {
+		if got := previewText(previewBody(tc.in)); got != tc.want {
+			t.Fatalf("%s: 期望 %q，实际 %q", tc.name, tc.want, got)
+		}
+	}
+}

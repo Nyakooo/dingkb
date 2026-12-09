@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +45,7 @@ type searchMatch struct {
 type messagePage struct {
 	Messages []storedMessage `json:"messages"`
 	Next     string          `json:"next"`
+	SelfUID  string          `json:"self_uid,omitempty"`
 }
 
 func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
@@ -108,10 +109,13 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 			c.Latest = time.UnixMilli(ts).Local().Format(time.RFC3339)
 		}
 		if body != "" {
-			if c.Kind == "群聊" && notice == 0 && sender != "" {
-				body = sender + ": " + body
+			clean := previewBody(body)
+			if clean != "" {
+				if c.Kind == "群聊" && notice == 0 && sender != "" {
+					clean = sender + ": " + clean
+				}
+				c.Preview = previewText(clean)
 			}
-			c.Preview = previewText(body)
 		}
 		out = append(out, c)
 	}
@@ -147,6 +151,60 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 		}
 	}
 	return out, nil
+}
+
+var (
+	previewHeadingRe = regexp.MustCompile(`^\s{0,3}#{1,6}\s+`)
+	previewRuleRe    = regexp.MustCompile(`^\s*(?:---+|\*\*\*+)\s*$`)
+	previewImageRe   = regexp.MustCompile(`!\[[^\]]*\]\([^)]+\)`)
+	previewLinkRe    = regexp.MustCompile(`\[([^\]]*)\]\([^)]+\)`)
+	previewHTMLTagRe = regexp.MustCompile(`(?i)</?(?:font|br)\b[^>]*>`)
+	previewInlineRe  = regexp.MustCompile(`\*\*([^*]+)\*\*|` + "`([^`]+)`")
+)
+
+// previewBody 剥离引用块、Markdown 语法和样式标签，保留和钉钉列表一致的纯文本摘要。
+func previewBody(s string) string {
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\n")
+	var reply, quoted []string
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" || previewRuleRe.MatchString(t) {
+			continue
+		}
+		if strings.HasPrefix(t, ">") {
+			for strings.HasPrefix(t, ">") {
+				t = strings.TrimSpace(strings.TrimPrefix(t, ">"))
+			}
+			if t != "" {
+				quoted = append(quoted, t)
+			}
+			continue
+		}
+		reply = append(reply, t)
+	}
+	chosen := reply
+	if len(chosen) == 0 {
+		chosen = quoted
+	}
+	parts := make([]string, 0, len(chosen))
+	for _, line := range chosen {
+		line = previewHeadingRe.ReplaceAllString(line, "")
+		line = previewImageRe.ReplaceAllString(line, "[图片]")
+		line = previewLinkRe.ReplaceAllStringFunc(line, func(m string) string {
+			sub := previewLinkRe.FindStringSubmatch(m)
+			if len(sub) > 1 && strings.TrimSpace(sub[1]) != "" {
+				return strings.TrimSpace(sub[1])
+			}
+			return "[链接]"
+		})
+		line = previewHTMLTagRe.ReplaceAllString(line, " ")
+		line = previewInlineRe.ReplaceAllString(line, "$1$2")
+		line = strings.TrimSpace(line)
+		if line != "" {
+			parts = append(parts, line)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // previewText 把最后一条消息压成一行摘要，避免列表接口返回整段正文。
@@ -224,7 +282,7 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0) FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,'') FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
@@ -232,7 +290,7 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 		var m storedMessage
 		var reactions string
 		var notice int
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice); e != nil {
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo); e != nil {
 			rows.Close()
 			return out, e
 		}
@@ -324,6 +382,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 			http.Error(w, "读取消息失败", 400)
 			return
 		}
+		v.SelfUID = uid
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(v)
 	})

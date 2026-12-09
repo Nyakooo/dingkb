@@ -38,6 +38,7 @@ type storedMessage struct {
 	Body         string           `json:"body"`
 	ContentType  int              `json:"content_type,omitempty"`
 	Notice       bool             `json:"notice,omitempty"`
+	ReplyTo      string           `json:"reply_to,omitempty"`
 	Reactions    []storedReaction `json:"reactions,omitempty"`
 	Assets       []storedAsset    `json:"assets"`
 }
@@ -79,6 +80,10 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	if e = ensureColumn(db, "messages", "notice", `notice INTEGER NOT NULL DEFAULT 0`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "messages", "reply_to", `reply_to TEXT NOT NULL DEFAULT ''`); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -352,7 +357,7 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 				break
 			}
 			body := itemBody(x)
-			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice) VALUES(?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice)
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice, x.replyTo)
 			if err != nil {
 				e = err
 				break
@@ -360,7 +365,7 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			n, _ := res.RowsAffected()
 			batchCount += int(n)
 			if n == 0 {
-				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.key); e != nil {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=?,reply_to=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.replyTo, x.key); e != nil {
 					break
 				}
 				// 正文变化时才更新，避免无谓的 FTS 重建。
@@ -376,7 +381,8 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			if _, e = tx.Exec(`INSERT INTO message_source(message_key,raw_content,raw_attachments) VALUES(?,?,?) ON CONFLICT(message_key) DO UPDATE SET raw_content=excluded.raw_content,raw_attachments=excluded.raw_attachments`, x.key, x.raw, x.attachments); e != nil {
 				break
 			}
-			for i, a := range attachments(x) {
+			atts := attachments(x)
+			for i, a := range atts {
 				name := a.name
 				if name == "" {
 					name = "附件"
@@ -401,7 +407,7 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 				if a.image || x.kind == 2 || strings.Contains("|.jpg|.jpeg|.png|.gif|.webp|.bmp|", "|"+ext+"|") {
 					kind = "image"
 				}
-				_, e = tx.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE assets.source END, local_path=CASE WHEN excluded.local_path<>'' THEN excluded.local_path ELSE assets.local_path END`, aid, x.key, name, source, local, kind)
+				_, e = tx.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE assets.source END, local_path=CASE WHEN excluded.local_path<>'' THEN excluded.local_path ELSE assets.local_path END`, aid, x.key, name, source, local, kind)
 				if e != nil {
 					break
 				}
@@ -409,6 +415,29 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 					_, e = tx.Exec(`INSERT INTO asset_remote(asset_id,url) VALUES(?,?) ON CONFLICT(asset_id) DO UPDATE SET url=excluded.url`, aid, a.remote)
 					if e != nil {
 						break
+					}
+				}
+			}
+			if e == nil && x.kind == 102 && len(atts) == 0 {
+				sub := `SELECT id FROM assets WHERE message_key=?`
+				if _, e = tx.Exec(`DELETE FROM thumbnails WHERE asset_id IN (`+sub+`)`, x.key); e == nil {
+					if _, e = tx.Exec(`DELETE FROM asset_remote WHERE asset_id IN (`+sub+`)`, x.key); e == nil {
+						_, e = tx.Exec(`DELETE FROM assets WHERE message_key=?`, x.key)
+					}
+				}
+			} else if e == nil && (x.kind == 2 || x.kind == 3100) && len(atts) > 0 {
+				placeholders := make([]string, len(atts))
+				args := make([]any, 0, len(atts)+1)
+				args = append(args, x.key)
+				for i := range atts {
+					placeholders[i] = "?"
+					args = append(args, idHash(x.key+"\x00"+fmt.Sprint(i)))
+				}
+				inClause := strings.Join(placeholders, ",")
+				sub := `SELECT id FROM assets WHERE message_key=? AND id NOT IN (` + inClause + `)`
+				if _, e = tx.Exec(`DELETE FROM thumbnails WHERE asset_id IN (`+sub+`)`, args...); e == nil {
+					if _, e = tx.Exec(`DELETE FROM asset_remote WHERE asset_id IN (`+sub+`)`, args...); e == nil {
+						_, e = tx.Exec(`DELETE FROM assets WHERE message_key=? AND id NOT IN (`+inClause+`)`, args...)
 					}
 				}
 			}
@@ -460,11 +489,13 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 
 // loadStoredMessageStates 返回本地消息的正文、表情与通知标记快照。
 type storedMessageState struct {
-	body      string
-	reactions string
-	notice    bool
-	sender    string
-	cardID    string
+	body           string
+	reactions      string
+	notice         bool
+	sender         string
+	cardID         string
+	replyTo        string
+	dupImageAssets bool
 }
 
 func loadCachedCards(db *sql.DB) (map[string]cardResult, error) {
@@ -502,7 +533,7 @@ func preserveLoadedCards(items []item, known map[string]storedMessageState) {
 }
 
 func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) {
-	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, CASE WHEN m.content_type IN (2900,2950) THEN coalesce(s.raw_content,'') ELSE '' END FROM messages m LEFT JOIN message_source s ON s.message_key=m.key`)
+	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''), CASE WHEN m.content_type IN (2900,2950) THEN coalesce(s.raw_content,'') ELSE '' END FROM messages m LEFT JOIN message_source s ON s.message_key=m.key`)
 	if e != nil {
 		return nil, e
 	}
@@ -513,22 +544,69 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 		var st storedMessageState
 		var notice int
 		var raw string
-		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &raw); e != nil {
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &st.replyTo, &raw); e != nil {
 			return nil, e
 		}
 		st.cardID = cardInstanceID(raw)
 		st.notice = notice != 0
 		out[k] = st
 	}
-	return out, rows.Err()
+	if e = rows.Err(); e != nil {
+		return nil, e
+	}
+	dupRows, e := db.Query(`SELECT a.message_key FROM assets a JOIN messages m ON m.key=a.message_key WHERE m.content_type=2 GROUP BY a.message_key HAVING COUNT(*)>1`)
+	if e != nil {
+		return nil, e
+	}
+	defer dupRows.Close()
+	for dupRows.Next() {
+		var k string
+		if e = dupRows.Scan(&k); e != nil {
+			return nil, e
+		}
+		st := out[k]
+		st.dupImageAssets = true
+		out[k] = st
+	}
+	if e = dupRows.Err(); e != nil {
+		return nil, e
+	}
+	// 图文混排（3100）若同一张图的多个缩放分辨率同时落库，也在下次同步时自动去重。
+	mixedRows, e := db.Query(`SELECT a.message_key, coalesce(r.url,'') FROM assets a JOIN messages m ON m.key=a.message_key LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE m.content_type=3100 AND a.kind='image' AND a.message_key IN (SELECT message_key FROM assets WHERE kind='image' GROUP BY message_key HAVING COUNT(*)>1)`)
+	if e != nil {
+		return nil, e
+	}
+	defer mixedRows.Close()
+	seenBase := map[string]map[string]bool{}
+	for mixedRows.Next() {
+		var k, u string
+		if e = mixedRows.Scan(&k, &u); e != nil {
+			return nil, e
+		}
+		base := imageCanonicalURL(u)
+		if base == "" {
+			continue
+		}
+		if seenBase[k] == nil {
+			seenBase[k] = map[string]bool{}
+		}
+		if seenBase[k][base] {
+			st := out[k]
+			st.dupImageAssets = true
+			out[k] = st
+			continue
+		}
+		seenBase[k][base] = true
+	}
+	return out, mixedRows.Err()
 }
 
-// pendingItems 只保留新增、正文、表情或通知标记发生变化的消息。
+// pendingItems 只保留新增、正文、表情、通知标记或重复图片资源需要修正的消息。
 func pendingItems(items []item, known map[string]storedMessageState) []item {
 	out := make([]item, 0, len(items))
 	for _, x := range items {
 		old, ok := known[x.key]
-		if !ok || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
+		if !ok || old.dupImageAssets || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
 			out = append(out, x)
 		}
 	}
