@@ -236,16 +236,40 @@ func plainTemplateText(s string) string {
 	return strings.TrimSpace(htmlBreak.ReplaceAllString(s, "\n"))
 }
 
-// systemNotice 判断消息是否为钉钉的群系统通知（如知识库文档更新）。
+// systemNotice 判断消息是否为钉钉的群系统通知（如知识库文档更新或动态推送提示）。
 func systemNotice(extension string) bool {
 	var m struct {
-		BIType string `json:"BIType"`
+		BIType      string `json:"BIType"`
+		MsgSrcBizID string `json:"msgSrcBizId"`
 	}
 	if json.Unmarshal([]byte(extension), &m) != nil {
 		return false
 	}
-	t := strings.ToLower(m.BIType)
-	return strings.Contains(t, "notify") || strings.Contains(t, "notice")
+	for _, raw := range []string{m.BIType, m.MsgSrcBizID} {
+		t := strings.ToLower(raw)
+		if strings.Contains(t, "notify") || strings.Contains(t, "notice") || strings.Contains(t, "notification") {
+			return true
+		}
+	}
+	return false
+}
+
+func tableHasColumn(db *sql.DB, table, column string) bool {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, table))
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && strings.EqualFold(name, column) {
+			return true
+		}
+	}
+	return false
 }
 
 // selfOnlyNotice 判断是否为“仅你可见”的客户端提示（如文档权限变更）。

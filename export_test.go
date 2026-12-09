@@ -74,6 +74,93 @@ func TestReadItemsReactions(t *testing.T) {
 	}
 }
 
+func TestReadItemsCreatorTypeNotice(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "db")
+	db, e := sql.Open("sqlite", p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	queries := []string{
+		`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`,
+		`CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`,
+		`CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,creatorType INTEGER,content TEXT,attachments TEXT,extension TEXT,createdAt INTEGER,recallStatus INTEGER)`,
+		`INSERT INTO tbconversation VALUES ('g1','示例群',2,3,200,0,1)`,
+		`INSERT INTO tbuser_profile_v2 VALUES (7,'张三','')`,
+		`INSERT INTO tbmsg_000 VALUES (1,101,'g1',7,1,1,'{"text":"普通消息"}','','{}',1733014800000,0)`,
+		`INSERT INTO tbmsg_000 VALUES (2,102,'g1',7,1,2,'{"text":"群动态推送由管理员开启"}','','{}',1733014860000,0)`,
+	}
+	for _, q := range queries {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	db.Close()
+	s, e := openChatDB(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.db.Close()
+	items, e := readItemsForUser(s, "", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(items) != 2 {
+		t.Fatalf("期望 2 条消息，实际 %d", len(items))
+	}
+	if items[0].notice {
+		t.Fatalf("creatorType=1 普通消息不应判定为系统通知")
+	}
+	if !items[1].notice {
+		t.Fatalf("creatorType=2 系统消息应判定为系统通知")
+	}
+}
+
+func TestResolveAtMentions(t *testing.T) {
+	got := resolveAtMentions(
+		"@10000001 @10000002 @10 请看下，邮箱 user@163.com 勿改",
+		`{"10000001":"张三(张三)","10":"所有人"}`,
+		map[string]string{"10000002": "李四"},
+	)
+	want := "@张三 @李四 @所有人 请看下，邮箱 user@163.com 勿改"
+	if got != want {
+		t.Fatalf("期望 %q，实际 %q", want, got)
+	}
+}
+
+func TestReadItemsAtIdsColumn(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "db")
+	db, e := sql.Open("sqlite", p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	queries := []string{
+		`CREATE TABLE tbconversation (cid TEXT,title TEXT,type INTEGER,memberCount INTEGER,lastModify INTEGER,top INTEGER,status INTEGER)`,
+		`CREATE TABLE tbuser_profile_v2(uid INTEGER,realName TEXT,nick TEXT)`,
+		`CREATE TABLE tbmsg_000 (primaryKey INTEGER,mid INTEGER,cid TEXT,senderId INTEGER,contentType INTEGER,creatorType INTEGER,content TEXT,attachments TEXT,extension TEXT,atIds TEXT,createdAt INTEGER,recallStatus INTEGER)`,
+		`INSERT INTO tbconversation VALUES ('g1','示例群',2,3,200,0,1)`,
+		`INSERT INTO tbuser_profile_v2 VALUES (7,'王五','')`,
+		`INSERT INTO tbmsg_000 VALUES (1,101,'g1',7,1,1,'{"text":"@10000001 @10000002"}','','{}','{"10000001":"张三","10000002":"李四"}',1733014800000,0)`,
+	}
+	for _, q := range queries {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	db.Close()
+	s, e := openChatDB(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.db.Close()
+	items, e := readItemsForUser(s, "", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(items) != 1 || items[0].text != "@张三 @李四" {
+		t.Fatalf("@UID 未还原为人名: %+v", items)
+	}
+}
+
 func TestSyncEncryptedSnapshot(t *testing.T) {
 	s := fixture(t)
 	var seq int

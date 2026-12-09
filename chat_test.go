@@ -15,6 +15,9 @@ func TestSystemNoticeMarkdown(t *testing.T) {
 	if !systemNotice(`{"BIType":"wiki_feeds_notify"}`) {
 		t.Fatal("未识别为系统通知")
 	}
+	if !systemNotice(`{"msgSrcBizId":"doc.groupwiki.notification"}`) {
+		t.Fatal("未识别 msgSrcBizId 系统通知")
+	}
 	if systemNotice(`{"BIType":"text"}`) {
 		t.Fatal("普通消息被误判为系统通知")
 	}

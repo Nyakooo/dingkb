@@ -15,8 +15,8 @@ import (
 type item struct {
 	key, cid, title, sender, text, raw, attachments string
 	senderID                                        string
-	extension, reactions                            string
-	kind                                            int
+	extension, reactions, atIDs                     string
+	kind, creatorType                               int
 	notice                                          bool
 	timestamp                                       int64
 	conversationType                                int
@@ -38,9 +38,17 @@ const profileNameExpr = `CASE WHEN coalesce(u.realName,'')<>'' AND coalesce(u.ni
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	query := []string{}
 	for _, t := range s.tables {
-		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,content,attachments,extension,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, t))
+		creatorExpr := "0"
+		if tableHasColumn(s.db, t, "creatorType") {
+			creatorExpr = "coalesce(creatorType,0)"
+		}
+		atExpr := "''"
+		if tableHasColumn(s.db, t, "atIds") {
+			atExpr = "coalesce(atIds,'')"
+		}
+		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,%s AS creatorType,content,attachments,extension,%s AS atIds,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, creatorExpr, atExpr, t))
 	}
-	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),` + profileNameExpr + ` FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
+	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),` + profileNameExpr + ` FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
 	if e != nil {
 		return nil, e
 	}
@@ -50,7 +58,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		var x item
 		var pk any
 		var sender sql.NullInt64
-		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.raw, &x.attachments, &x.extension, &x.timestamp, &x.title, &x.conversationType, &x.sender); e != nil {
+		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.creatorType, &x.raw, &x.attachments, &x.extension, &x.atIDs, &x.timestamp, &x.title, &x.conversationType, &x.sender); e != nil {
 			return nil, e
 		}
 		if x.cid == "" || x.timestamp <= 0 {
@@ -70,7 +78,7 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 			x.title = x.cid
 		}
 		x.text = messageText(x.kind, x.raw, x.extension)
-		if systemNotice(x.extension) || selfOnlyNotice(x.text, x.senderID, uid) {
+		if x.creatorType == 2 || systemNotice(x.extension) || selfOnlyNotice(x.text, x.senderID, uid) {
 			x.notice = true
 			if md := noticeMarkdown(x.attachments); md != "" {
 				x.text = plainTemplateText(md)
@@ -129,11 +137,17 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		}
 	}
 	// 新版钉钉的资料表不再写 realName，真实姓名只出现在回复/引用的元数据与 @ 列表中。
-	if names := displayNameMap(out); len(names) > 0 {
+	names := displayNameMap(out)
+	if len(names) > 0 {
 		for i := range out {
 			if name := names[out[i].senderID]; name != "" {
 				out[i].sender = cleanDisplayName(name)
 			}
+		}
+	}
+	for i := range out {
+		if strings.Contains(out[i].text, "@") {
+			out[i].text = resolveAtMentions(out[i].text, out[i].atIDs, names, profiles)
 		}
 	}
 	var imageTable bool
@@ -201,6 +215,16 @@ type attachment struct {
 func displayNameMap(items []item) map[string]string {
 	names := map[string]string{}
 	for _, x := range items {
+		if x.atIDs != "" {
+			var m map[string]string
+			if json.Unmarshal([]byte(x.atIDs), &m) == nil {
+				for uid, name := range m {
+					if uid != "10" {
+						betterName(names, uid, name)
+					}
+				}
+			}
+		}
 		if strings.Contains(x.raw, "atOpenIds") {
 			var v any
 			if json.Unmarshal([]byte(x.raw), &v) == nil {
@@ -235,6 +259,64 @@ func displayNameMap(items []item) map[string]string {
 		}
 	}
 	return names
+}
+
+var atUIDPattern = regexp.MustCompile(`@(\d+)`)
+
+// resolveAtMentions 把消息正文里的 @UID 占位符替换为可读人名。
+// 优先使用消息自带的 atIds 映射，缺失时按 UID 回退到全局姓名表和资料表。
+func resolveAtMentions(text, atIDs string, fallbacks ...map[string]string) string {
+	if !strings.Contains(text, "@") {
+		return text
+	}
+	local := map[string]string{}
+	if atIDs != "" {
+		_ = json.Unmarshal([]byte(atIDs), &local)
+	}
+	matches := atUIDPattern.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		uid := text[m[2]:m[3]]
+		// 跳过邮箱等紧跟在 ASCII 标识符后的 @数字，以及 @163.com 这类域名。
+		if start > 0 {
+			c := text[start-1]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '%' || c == '+' || c == '-' {
+				continue
+			}
+		}
+		if end+1 < len(text) && text[end] == '.' {
+			c := text[end+1]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				continue
+			}
+		}
+		name := strings.TrimSpace(local[uid])
+		if name == "" && len(uid) >= 5 {
+			for _, fb := range fallbacks {
+				if v := strings.TrimSpace(fb[uid]); v != "" {
+					name = v
+					break
+				}
+			}
+		}
+		if name == "" {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteByte('@')
+		b.WriteString(cleanDisplayName(name))
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
 }
 
 // harvestNames 递归解析消息 JSON（含被转义的字符串），收集 atOpenIds 中的 UID → 显示名。
