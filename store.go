@@ -53,7 +53,7 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_time ON messages(timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_sender_time ON messages(sender_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
 		if _, e = db.Exec(q); e != nil {
 			db.Close()
 			return nil, e
@@ -198,47 +198,59 @@ func addConversation(tx *sql.Tx, id, name, kind string, ts int64) error {
 	return e
 }
 func copyResource(src, dest string) error {
+	_, err := copyResourceReplace(src, dest, false)
+	return err
+}
+
+func copyResourceReplace(src, dest string, replaceLarger bool) (bool, error) {
 	if !filepath.IsAbs(src) || strings.HasPrefix(src, `\\`) {
-		return errors.New("非本地资源")
+		return false, errors.New("非本地资源")
 	}
 	in, e := os.Open(src)
 	if e != nil {
-		return e
+		return false, e
 	}
 	defer in.Close()
 	info, e := in.Stat()
 	if e != nil {
-		return e
+		return false, e
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("资源不是普通文件")
+		return false, errors.New("资源不是普通文件")
 	}
 	if e = os.MkdirAll(filepath.Dir(dest), 0700); e != nil {
-		return e
+		return false, e
 	}
-	if _, e = os.Stat(dest); e == nil {
-		return nil
+	upgraded := false
+	if destInfo, e := os.Stat(dest); e == nil {
+		if !replaceLarger || info.Size() <= destInfo.Size() {
+			return false, nil
+		}
+		upgraded = true
 	} else if !os.IsNotExist(e) {
-		return e
+		return false, e
 	}
 	out, e := os.CreateTemp(filepath.Dir(dest), ".resource-*")
 	if e != nil {
-		return e
+		return false, e
 	}
 	name := out.Name()
 	defer os.Remove(name)
 	if _, e = io.Copy(out, in); e != nil {
 		out.Close()
-		return e
+		return false, e
 	}
 	if e = out.Sync(); e != nil {
 		out.Close()
-		return e
+		return false, e
 	}
 	if e = out.Close(); e != nil {
-		return e
+		return false, e
 	}
-	return os.Rename(name, dest)
+	if e = os.Rename(name, dest); e != nil {
+		return false, e
+	}
+	return upgraded, nil
 }
 func cacheCandidates(base string) map[string][]string {
 	found := map[string][]string{}
@@ -325,11 +337,18 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			}
 		}
 	}
-	if progress != nil {
-		progress("扫描本机资源缓存", 0, 0)
+	var candidates map[string][]string
+	getCandidates := func() map[string][]string {
+		if candidates == nil {
+			if progress != nil {
+				progress("扫描本机资源缓存", 0, 0)
+			}
+			candidates = cacheCandidates(c.DataDir)
+		}
+		return candidates
 	}
-	candidates := cacheCandidates(c.DataDir)
 	preserveLoadedCards(items, known)
+	markUpgradeableImages(db, c.Root, items, known)
 	items = pendingItems(items, known)
 	count := 0
 	if progress != nil {
@@ -389,17 +408,9 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 				}
 				aid := idHash(x.key + "\x00" + fmt.Sprint(i))
 				source := a.path
-				if _, err := os.Stat(source); (source == "" || err != nil) && len(candidates[strings.ToLower(name)]) == 1 {
-					source = candidates[strings.ToLower(name)][0]
-				}
-				local := ""
-				if filepath.IsAbs(source) && !strings.HasPrefix(source, `\\`) {
-					if st, err := os.Stat(source); err == nil && st.Mode().IsRegular() {
-						ext := safeExtension(name)
-						local = filepath.ToSlash(filepath.Join("attachments", aid+ext))
-						if e = copyResource(source, filepath.Join(c.Root, filepath.FromSlash(local))); e != nil {
-							break
-						}
+				if _, err := os.Stat(source); source == "" || err != nil {
+					if matched := getCandidates()[strings.ToLower(name)]; len(matched) == 1 {
+						source = matched[0]
 					}
 				}
 				kind := "file"
@@ -407,9 +418,26 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 				if a.image || x.kind == 2 || strings.Contains("|.jpg|.jpeg|.png|.gif|.webp|.bmp|", "|"+ext+"|") {
 					kind = "image"
 				}
+				local := ""
+				upgraded := false
+				if filepath.IsAbs(source) && !strings.HasPrefix(source, `\\`) {
+					if st, err := os.Stat(source); err == nil && st.Mode().IsRegular() {
+						ext := safeExtension(name)
+						local = filepath.ToSlash(filepath.Join("attachments", aid+ext))
+						var optStatus string
+						_ = tx.QueryRow(`SELECT coalesce(opt_status,'') FROM assets WHERE id=?`, aid).Scan(&optStatus)
+						upgraded, e = copyResourceReplace(source, filepath.Join(c.Root, filepath.FromSlash(local)), kind == "image" && optStatus == "")
+						if e != nil {
+							break
+						}
+					}
+				}
 				_, e = tx.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE assets.source END, local_path=CASE WHEN excluded.local_path<>'' THEN excluded.local_path ELSE assets.local_path END`, aid, x.key, name, source, local, kind)
 				if e != nil {
 					break
+				}
+				if upgraded {
+					_, _ = tx.Exec(`DELETE FROM thumbnails WHERE asset_id=?`, aid)
 				}
 				if a.remote != "" {
 					_, e = tx.Exec(`INSERT INTO asset_remote(asset_id,url) VALUES(?,?) ON CONFLICT(asset_id) DO UPDATE SET url=excluded.url`, aid, a.remote)
@@ -469,8 +497,14 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	if e = backfillImageAssets(db); e != nil {
 		return count, e
 	}
-	if e = recoverMissingAssets(ctx, db, c.Root, candidates, progress); e != nil {
-		return count, e
+	var missingAssets int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE local_path=''`).Scan(&missingAssets); err != nil {
+		return count, err
+	}
+	if missingAssets > 0 {
+		if e = recoverMissingAssets(ctx, db, c.Root, getCandidates(), progress); e != nil {
+			return count, e
+		}
 	}
 	if progress != nil {
 		progress("尝试补充远程资源", 0, 0)
@@ -496,6 +530,7 @@ type storedMessageState struct {
 	cardID         string
 	replyTo        string
 	dupImageAssets bool
+	upgradeImage   bool
 }
 
 func loadCachedCards(db *sql.DB) (map[string]cardResult, error) {
@@ -601,12 +636,79 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 	return out, mixedRows.Err()
 }
 
-// pendingItems 只保留新增、正文、表情、通知标记或重复图片资源需要修正的消息。
+// markUpgradeableImages 标记本机已有更清晰图片源或新增远程链接的图片消息，使其在下次同步时自动升级。
+func markUpgradeableImages(db *sql.DB, root string, items []item, known map[string]storedMessageState) {
+	rows, err := db.Query(`SELECT a.message_key, a.local_path, coalesce(a.opt_status,''), coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.kind='image'`)
+	if err != nil {
+		return
+	}
+	type imgMeta struct {
+		localPath  string
+		compressed bool
+		hasRemote  bool
+	}
+	stored := map[string]imgMeta{}
+	for rows.Next() {
+		var k, lp, opt, u string
+		if err := rows.Scan(&k, &lp, &opt, &u); err != nil {
+			continue
+		}
+		cur := stored[k]
+		if cur.localPath == "" && lp != "" {
+			cur.localPath = lp
+		}
+		if opt != "" {
+			cur.compressed = true
+		}
+		if u != "" {
+			cur.hasRemote = true
+		}
+		stored[k] = cur
+	}
+	rows.Close()
+
+	for _, x := range items {
+		if x.kind != 2 && len(x.images) == 0 {
+			continue
+		}
+		old, ok := known[x.key]
+		if !ok {
+			continue
+		}
+		meta := stored[x.key]
+		atts := attachments(x)
+		needUpgrade := false
+		var storedSize int64 = -1
+		if meta.localPath != "" {
+			if st, err := os.Stat(filepath.Join(root, filepath.FromSlash(meta.localPath))); err == nil && st.Mode().IsRegular() {
+				storedSize = st.Size()
+			}
+		}
+		for _, a := range atts {
+			if a.remote != "" && !meta.hasRemote {
+				needUpgrade = true
+				break
+			}
+			if !meta.compressed && a.path != "" {
+				if okSrc, srcSize := fileStatSize(a.path); okSrc && srcSize > storedSize {
+					needUpgrade = true
+					break
+				}
+			}
+		}
+		if needUpgrade {
+			old.upgradeImage = true
+			known[x.key] = old
+		}
+	}
+}
+
+// pendingItems 只保留新增、正文、表情、通知标记、重复图片或可升级清晰度的消息。
 func pendingItems(items []item, known map[string]storedMessageState) []item {
 	out := make([]item, 0, len(items))
 	for _, x := range items {
 		old, ok := known[x.key]
-		if !ok || old.dupImageAssets || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
+		if !ok || old.dupImageAssets || old.upgradeImage || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
 			out = append(out, x)
 		}
 	}

@@ -145,6 +145,80 @@ func downloadMissing(ctx context.Context, db *sql.DB, root string, progress func
 		return nil
 	})
 }
+var remoteAssetClient = func() *http.Client {
+	return &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		_, err := allowedRemote(req.URL.String())
+		return err
+	}}
+}
+
+func fetchRemoteImage(ctx context.Context, client *http.Client, raw string) ([]byte, string, error) {
+	u, e := allowedRemote(raw)
+	if e != nil {
+		return nil, "", e
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if e != nil {
+		return nil, "", e
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, "", e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", errors.New("资源服务未返回文件")
+	}
+	if resp.ContentLength > maxRemoteAssetBytes {
+		return nil, "", errors.New("资源超过大小限制")
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/json") {
+		return nil, "", errors.New("资源服务返回非文件内容")
+	}
+	data, e := io.ReadAll(io.LimitReader(resp.Body, maxRemoteAssetBytes+1))
+	if e != nil {
+		return nil, "", e
+	}
+	if len(data) == 0 {
+		return nil, "", errors.New("资源为空")
+	}
+	if int64(len(data)) > maxRemoteAssetBytes {
+		return nil, "", errors.New("资源超过大小限制")
+	}
+	sniff := http.DetectContentType(data)
+	if strings.Contains(sniff, "text/html") || strings.Contains(sniff, "application/json") || !strings.HasPrefix(sniff, "image/") {
+		return nil, "", errors.New("资源服务返回非图片内容")
+	}
+	return data, sniff, nil
+}
+
+// fetchRemoteOriginalImage 优先尝试去掉钉钉 CDN 缩放后缀拉取高清原图，失败则回退原始链接。
+func fetchRemoteOriginalImage(ctx context.Context, client *http.Client, remoteURL string) ([]byte, string, error) {
+	candidates := []string{}
+	if stripped := stripDingImageResizeSuffix(remoteURL); stripped != "" && stripped != remoteURL {
+		candidates = append(candidates, stripped)
+	}
+	if remoteURL != "" {
+		candidates = append(candidates, remoteURL)
+	}
+	var lastErr error
+	for _, u := range candidates {
+		data, ct, err := fetchRemoteImage(ctx, client, u)
+		if err == nil {
+			return data, ct, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无可用远程链接")
+	}
+	return nil, "", lastErr
+}
+
 func safeExtension(name string) string {
 	ext := filepath.Ext(name)
 	if len(ext) > 12 {

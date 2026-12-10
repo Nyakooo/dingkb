@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
 	"io/fs"
 	"mime"
 	"net"
@@ -312,26 +313,19 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 		b, _ := json.Marshal(pageCursor{last.Timestamp, last.Key})
 		out.Next = base64.RawURLEncoding.EncodeToString(b)
 	}
-	for i := range out.Messages {
-		a, e := db.Query(`SELECT id,name,local_path,kind FROM assets WHERE message_key=? ORDER BY id`, out.Messages[i].Key)
-		if e != nil {
-			return out, e
+	if len(out.Messages) > 0 {
+		keys := make([]string, len(out.Messages))
+		for i := range out.Messages {
+			keys[i] = out.Messages[i].Key
 		}
-		for a.Next() {
-			var v storedAsset
-			var kind string
-			if e = a.Scan(&v.ID, &v.Name, &v.Path, &kind); e != nil {
-				a.Close()
-				return out, e
+		byKey, err := loadAssetsByMessageKeys(db, keys)
+		if err != nil {
+			return out, err
+		}
+		for i := range out.Messages {
+			if list := byKey[out.Messages[i].Key]; len(list) > 0 {
+				out.Messages[i].Assets = list
 			}
-			v.Available = v.Path != ""
-			v.Image = kind == "image"
-			out.Messages[i].Assets = append(out.Messages[i].Assets, v)
-		}
-		e = a.Err()
-		a.Close()
-		if e != nil {
-			return out, e
 		}
 	}
 	return out, nil
@@ -418,12 +412,29 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
 	mux.HandleFunc("/api/asset", func(w http.ResponseWriter, r *http.Request) {
-		var p string
-		query := `SELECT local_path FROM assets WHERE id=?`
+		id := r.URL.Query().Get("id")
+		full := r.URL.Query().Get("full") == "1"
+		var p, kind, remoteURL string
 		if r.URL.Query().Get("thumb") == "1" {
-			query = `SELECT coalesce((SELECT local_path FROM thumbnails WHERE asset_id=assets.id),local_path) FROM assets WHERE id=?`
+			if e := db.QueryRow(`SELECT coalesce((SELECT local_path FROM thumbnails WHERE asset_id=assets.id),local_path), kind, '' FROM assets WHERE id=?`, id).Scan(&p, &kind, &remoteURL); e != nil {
+				http.NotFound(w, r)
+				return
+			}
+		} else {
+			if e := db.QueryRow(`SELECT a.local_path, a.kind, coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.id=?`, id).Scan(&p, &kind, &remoteURL); e != nil {
+				http.NotFound(w, r)
+				return
+			}
 		}
-		if e := db.QueryRow(query, r.URL.Query().Get("id")).Scan(&p); e != nil || p == "" || !fs.ValidPath(p) || strings.ContainsAny(p, `\:`) {
+		if full && kind == "image" && remoteURL != "" && isSmallLocalImage(root, p) {
+			if data, ct, err := fetchRemoteOriginalImage(r.Context(), remoteAssetClient(), remoteURL); err == nil {
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("X-Asset-Source", "remote")
+				w.Write(data)
+				return
+			}
+		}
+		if p == "" || !fs.ValidPath(p) || strings.ContainsAny(p, `\:`) {
 			http.NotFound(w, r)
 			return
 		}
@@ -438,6 +449,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("X-Asset-Source", "local")
 		w.Header().Set("Content-Disposition", "attachment")
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
@@ -482,6 +494,27 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		mux.ServeHTTP(w, r)
 	})
 }
+// isSmallLocalImage 判断本地缓存的图片是否缺失或仅为小尺寸缩略图，以决定放大时是否尝试动态拉取远程高清原图。
+func isSmallLocalImage(root *os.Root, relPath string) bool {
+	if relPath == "" || !fs.ValidPath(relPath) || strings.ContainsAny(relPath, `\:`) {
+		return true
+	}
+	f, err := root.Open(relPath)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err == nil {
+		return cfg.Width < 800 && cfg.Height < 800
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	return info.Size() < 48*1024
+}
+
 type lazyZipWriter struct {
 	w        http.ResponseWriter
 	filename string

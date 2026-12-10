@@ -78,7 +78,7 @@ func createThumbnail(src, dest string) error {
 	return os.Rename(name, dest)
 }
 func generateThumbnails(ctx context.Context, db *sql.DB, root string, progress func(string, int, int)) error {
-	rows, e := db.Query(`SELECT a.id,a.local_path FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id WHERE a.kind='image' AND a.local_path<>'' AND t.asset_id IS NULL LIMIT 100`)
+	rows, e := db.Query(`SELECT a.id,a.local_path FROM assets a LEFT JOIN thumbnails t ON t.asset_id=a.id LEFT JOIN messages m ON m.key=a.message_key WHERE a.kind='image' AND a.local_path<>'' AND t.asset_id IS NULL ORDER BY coalesce(m.timestamp,0) DESC, a.rowid DESC LIMIT 100`)
 	if e != nil {
 		return e
 	}

@@ -169,6 +169,73 @@ func serviceListConversations(db *sql.DB, kind, q string, limit int) ([]serviceC
 	return out, rows.Err()
 }
 
+func loadAssetsByMessageKeys(db *sql.DB, keys []string) (map[string][]storedAsset, error) {
+	byKey := make(map[string][]storedAsset, len(keys))
+	if len(keys) == 0 {
+		return byKey, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(keys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := keys[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, len(batch))
+		for i, k := range batch {
+			args[i] = k
+		}
+		rows, err := db.Query(`SELECT message_key,id,name,local_path,kind FROM assets WHERE message_key IN (`+placeholders+`) ORDER BY id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var msgKey, kind string
+			var a storedAsset
+			if err = rows.Scan(&msgKey, &a.ID, &a.Name, &a.Path, &kind); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			a.Available = a.Path != ""
+			a.Image = kind == "image"
+			byKey[msgKey] = append(byKey[msgKey], a)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return byKey, nil
+}
+
+func attachServiceAssets(db *sql.DB, msgs []serviceMessage) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	keys := make([]string, len(msgs))
+	for i := range msgs {
+		keys[i] = msgs[i].Key
+	}
+	byKey, err := loadAssetsByMessageKeys(db, keys)
+	if err != nil {
+		return err
+	}
+	for i := range msgs {
+		list := byKey[msgs[i].Key]
+		if len(list) == 0 {
+			continue
+		}
+		assets := make([]serviceAsset, len(list))
+		for j, a := range list {
+			assets[j] = serviceAsset{ID: a.ID, Name: a.Name, Image: a.Image, Available: a.Available}
+		}
+		msgs[i].Assets = assets
+	}
+	return nil
+}
+
 func serviceQueryMessages(db *sql.DB, f messageQuery) (messageQueryResult, error) {
 	return serviceQueryMessagesAt(db, f, time.Now())
 }
@@ -281,27 +348,8 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 		out.HasMore = true
 		out.Messages = out.Messages[:limit]
 	}
-	for i := range out.Messages {
-		arows, err := db.Query(`SELECT id,name,local_path,kind FROM assets WHERE message_key=? ORDER BY id`, out.Messages[i].Key)
-		if err != nil {
-			return out, err
-		}
-		for arows.Next() {
-			var a serviceAsset
-			var localPath, kind string
-			if err = arows.Scan(&a.ID, &a.Name, &localPath, &kind); err != nil {
-				arows.Close()
-				return out, err
-			}
-			a.Available = localPath != ""
-			a.Image = kind == "image"
-			out.Messages[i].Assets = append(out.Messages[i].Assets, a)
-		}
-		err = arows.Err()
-		arows.Close()
-		if err != nil {
-			return out, err
-		}
+	if err := attachServiceAssets(db, out.Messages); err != nil {
+		return out, err
 	}
 	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
 		for i, j := 0, len(out.Messages)-1; i < j; i, j = i+1, j-1 {
@@ -420,6 +468,9 @@ func servicePersonRecentAt(db *sql.DB, name, senderID, scope, since, until, q, o
 		if len(out.Messages) > limit {
 			out.HasMore = true
 			out.Messages = out.Messages[:limit]
+		}
+		if err := attachServiceAssets(db, out.Messages); err != nil {
+			return out, err
 		}
 		if strings.EqualFold(strings.TrimSpace(order), "asc") {
 			for i, j := 0, len(out.Messages)-1; i < j; i, j = i+1, j-1 {

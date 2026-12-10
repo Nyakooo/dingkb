@@ -204,13 +204,28 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 				var c struct {
 					Filepath string `json:"filepath"`
 					Filename string `json:"filename"`
+					URL      string `json:"url"`
+					PicURL   string `json:"picUrl"`
 				}
-				if json.Unmarshal([]byte(out[i].raw), &c) == nil && strings.TrimSpace(c.Filepath) != "" {
-					name := c.Filename
-					if name == "" {
-						name = filepath.Base(c.Filepath)
+				if json.Unmarshal([]byte(out[i].raw), &c) == nil {
+					remote := strings.TrimSpace(c.URL)
+					if remote == "" {
+						remote = strings.TrimSpace(c.PicURL)
 					}
-					out[i].images = append(out[i].images, attachment{name: name, path: c.Filepath, image: true})
+					if _, err := allowedRemote(remote); err != nil {
+						remote = ""
+					}
+					fp := strings.TrimSpace(c.Filepath)
+					if fp != "" || remote != "" {
+						name := c.Filename
+						if name == "" && fp != "" {
+							name = filepath.Base(fp)
+						}
+						if name == "" {
+							name = "图片.jpg"
+						}
+						out[i].images = append(out[i].images, attachment{name: name, path: fp, remote: remote, image: true})
+					}
 				}
 			}
 		}
@@ -632,12 +647,39 @@ func dedupeImageAttachments(list []attachment) []attachment {
 	return out
 }
 
+// stripDingImageResizeSuffix 去掉钉钉图片 URL 末尾的缩放后缀（如 _200x200q90.webp）以尝试请求原图。
+func stripDingImageResizeSuffix(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	stripped := dingImageResizeSuffix.ReplaceAllString(u.Path, "")
+	if stripped == u.Path {
+		return raw
+	}
+	u.Path = stripped
+	u.RawPath = ""
+	return u.String()
+}
+
 // bestImageAttachment 从同一条图片消息的多个候选分辨率/缓存副本中挑出最清晰的一张。
-// 优先选择本机存在且体积最大的文件，其次选择带有远程下载地址的记录。
+// 优先选择本机存在且体积最大的文件，同时保留候选集中可用的远程下载地址。
 func bestImageAttachment(list []attachment) attachment {
 	best := list[0]
 	bestExist, bestSize := fileStatSize(best.path)
+	bestRemote := best.remote
 	for _, cur := range list[1:] {
+		if cur.remote != "" {
+			if bestRemote == "" {
+				bestRemote = cur.remote
+			} else if dingImageResizeSuffix.MatchString(bestRemote) && !dingImageResizeSuffix.MatchString(cur.remote) {
+				bestRemote = cur.remote
+			}
+		}
 		curExist, curSize := fileStatSize(cur.path)
 		better := false
 		switch {
@@ -651,6 +693,9 @@ func bestImageAttachment(list []attachment) attachment {
 		if better {
 			best, bestExist, bestSize = cur, curExist, curSize
 		}
+	}
+	if best.remote == "" && bestRemote != "" {
+		best.remote = bestRemote
 	}
 	return best
 }

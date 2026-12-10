@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -176,5 +177,103 @@ func TestBackfillRemoteImage(t *testing.T) {
 	var url, kind string
 	if err = db.QueryRow(`SELECT r.url,a.kind FROM assets a JOIN asset_remote r ON r.asset_id=a.id WHERE a.message_key='m'`).Scan(&url, &kind); err != nil || kind != "image" || url != "https://down-cdn.dingtalk.com/media/test.jpg" {
 		t.Fatalf("remote image missing: %q %q %v", url, kind, err)
+	}
+}
+
+func TestMessageQueryIndexesUsed(t *testing.T) {
+	db, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	explain := func(q string, args ...any) string {
+		rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			out += detail + "\n"
+		}
+		return out
+	}
+
+	p1 := explain(`SELECT key FROM messages ORDER BY timestamp DESC, key DESC LIMIT 20`)
+	if !strings.Contains(p1, "messages_time") {
+		t.Fatalf("全局按时间倒序查询未命中 messages_time 索引:\n%s", p1)
+	}
+	p2 := explain(`SELECT key FROM messages WHERE sender_id=? ORDER BY timestamp DESC, key DESC LIMIT 20`, "200")
+	if !strings.Contains(p2, "messages_sender_time") {
+		t.Fatalf("按发送人查近期消息未命中 messages_sender_time 索引:\n%s", p2)
+	}
+}
+
+func TestUpgradeSmallLocalImageAndRespectCompression(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	small := filepath.Join(dir, "attachments", "a1.jpg")
+	if err := os.MkdirAll(filepath.Dir(small), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(small, make([]byte, 100), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bigSrc := filepath.Join(dir, "big_src.jpg")
+	if err := os.WriteFile(bigSrc, make([]byte, 5000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c1','群','群聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m1','c1','张三',1,'[图片]',2)`,
+		`INSERT INTO assets(id,message_key,name,local_path,kind,opt_status) VALUES('a1','m1','a1.jpg','attachments/a1.jpg','image','')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	known, err := loadStoredMessageStates(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []item{{key: "m1", kind: 2, text: "[图片]", sender: "张三", images: []attachment{{name: "a1.jpg", path: bigSrc, image: true}}}}
+	markUpgradeableImages(db, dir, items, known)
+	if !known["m1"].upgradeImage {
+		t.Fatalf("未压缩小图出现更大本地源文件时应标记升级")
+	}
+	upgraded, err := copyResourceReplace(bigSrc, small, true)
+	if err != nil || !upgraded {
+		t.Fatalf("copyResourceReplace 应升级覆盖小图: upgraded=%v err=%v", upgraded, err)
+	}
+	if st, err := os.Stat(small); err != nil || st.Size() != 5000 {
+		t.Fatalf("升级后文件大小应为 5000，实际=%v %v", st, err)
+	}
+
+	// 若用户已压缩过（opt_status != ''），不应再次覆盖回未压缩大图。
+	if _, err := db.Exec(`UPDATE assets SET opt_status='compressed' WHERE id='a1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(small, make([]byte, 200), 0600); err != nil {
+		t.Fatal(err)
+	}
+	known2, err := loadStoredMessageStates(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markUpgradeableImages(db, dir, items, known2)
+	if known2["m1"].upgradeImage {
+		t.Fatalf("已压缩图片不应被标记为重新覆盖升级")
 	}
 }

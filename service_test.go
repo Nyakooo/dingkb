@@ -222,3 +222,38 @@ func TestMCPHTTPAndStdio(t *testing.T) {
 		t.Fatalf("stdio 输出缺少预期消息: %s", out.String())
 	}
 }
+
+func TestPersonRecentScopeAllIncludesAssets(t *testing.T) {
+	_, dir := seedServiceDB(t)
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`INSERT INTO assets(id,message_key,name,source,local_path,kind) VALUES('a1','100:200:1','demo.png','','attachments/a1.png','image')`); err != nil {
+		t.Fatal(err)
+	}
+
+	allRes, err := servicePersonRecent(db, "张三", "", "all", "7d", "", "", "asc", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRes, err := servicePersonRecent(db, "张三", "", "direct", "7d", "", "", "asc", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findAssets := func(msgs []serviceMessage, key string) []serviceAsset {
+		for _, m := range msgs {
+			if m.Key == key {
+				return m.Assets
+			}
+		}
+		return nil
+	}
+	aAll := findAssets(allRes.Messages, "100:200:1")
+	aDirect := findAssets(directRes.Messages, "100:200:1")
+	if len(aAll) != 1 || len(aDirect) != 1 || aAll[0] != aDirect[0] {
+		t.Fatalf("scope=all 与 scope=direct 的附件不一致: all=%+v direct=%+v", aAll, aDirect)
+	}
+}

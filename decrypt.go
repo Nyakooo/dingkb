@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/aes"
 	"crypto/hmac"
 	"crypto/md5"
@@ -100,35 +101,38 @@ func decrypt(input, output, uid, version, config string) error {
 	defer os.Remove(name)
 	defer tmp.Close()
 	buf := make([]byte, 4096)
+	reader := bufio.NewReaderSize(in, 1<<20)
+	writer := bufio.NewWriterSize(tmp, 1<<20)
 	first := true
 	for {
-		n, err := io.ReadFull(in, buf)
+		n, err := io.ReadFull(reader, buf)
 		if err == io.EOF {
 			break
 		}
-		if err != nil && err != io.ErrUnexpectedEOF {
+		if err == io.ErrUnexpectedEOF {
+			return errors.New("解密失败：加密数据库页不完整（非 4096 字节整数倍）")
+		}
+		if err != nil {
 			return err
 		}
-		if n == 4096 {
-			for i := 0; i < n; i += aes.BlockSize {
-				cipher.Decrypt(buf[i:i+aes.BlockSize], buf[i:i+aes.BlockSize])
-			}
+		for i := 0; i < n; i += aes.BlockSize {
+			cipher.Decrypt(buf[i:i+aes.BlockSize], buf[i:i+aes.BlockSize])
 		}
 		if first {
-			if n < 16 || string(buf[:16]) != "SQLite format 3\x00" {
+			if string(buf[:16]) != "SQLite format 3\x00" {
 				return errors.New("解密失败：SQLite 文件头不匹配，请检查 UID 和 salt")
 			}
 			first = false
 		}
-		if _, e = tmp.Write(buf[:n]); e != nil {
+		if _, e = writer.Write(buf[:n]); e != nil {
 			return e
-		}
-		if err == io.ErrUnexpectedEOF {
-			break
 		}
 	}
 	if first {
 		return errors.New("数据库为空")
+	}
+	if e = writer.Flush(); e != nil {
+		return e
 	}
 	if e = tmp.Close(); e != nil {
 		return e
