@@ -351,7 +351,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		b, _ := webFiles.ReadFile("web/index.html")
 		w.Write(b)
 	})
-	for _, name := range []string{"app.js", "admin.js", "markdown.js", "theme.js", "style.css", "favicon.svg"} {
+	for _, name := range []string{"app.js", "admin.js", "markdown.js", "service_docs.js", "theme.js", "style.css", "favicon.svg"} {
 		n := name
 		mux.HandleFunc("/"+n, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := webFiles.ReadFile("web/" + n)

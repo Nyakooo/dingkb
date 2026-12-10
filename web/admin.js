@@ -2,7 +2,7 @@
 (() => {
   const $ = s => document.querySelector(s);
   const panel = $('#admin'), content = $('#content'), title = $('#title'), footer = $('.main-footer'), btn = $('#admin-btn');
-  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, serviceInfo = null, tokenVisible = false, wasCompressing = false, compressActive = false;
+  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, serviceInfo = null, tokenVisible = false, serviceSubTab = 'overview', serviceDocId = 'mcp', serviceDocView = 'preview', wasCompressing = false, compressActive = false;
   let switchTab = () => {};
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n };
   const typingTarget = t => !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
@@ -175,6 +175,7 @@
     switchTab('ops');
     box.append(head, tabs, resPanel, opsPanel, svcPanel, el('p', 'admin-note', '提示：停止后台会在当前同步完成后退出；修改文档路径或同步间隔后，需要重启后台才会生效。钉钉账号目录与 UID 由程序自动获取，仅供查看。开放服务仅监听本机环回地址（127.0.0.1），外部调用需携带 Bearer Token。'));
     panel.append(box);
+    renderServiceDocs();
   }
   async function copyText(text, label) {
     try {
@@ -186,6 +187,34 @@
   }
   function buildServicePanel() {
     const wrap = el('div', 'service-wrap');
+
+    const subTabs = el('div', 'service-subtabs');
+    subTabs.setAttribute('role', 'tablist');
+    subTabs.setAttribute('aria-label', '开放服务二级页签');
+    const overviewPanel = el('div', 'service-subpanel');
+    overviewPanel.id = 'svc-panel-overview';
+    const docsPanel = el('div', 'service-subpanel');
+    docsPanel.id = 'svc-panel-docs';
+
+    const switchSubTab = name => {
+      serviceSubTab = name;
+      for (const b of subTabs.children) {
+        const on = b.dataset.subtab === name;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+      }
+      overviewPanel.hidden = name !== 'overview';
+      docsPanel.hidden = name !== 'docs';
+      if (name === 'docs') renderServiceDocs();
+    };
+    for (const [name, text] of [['overview', '服务概览与调试'], ['docs', 'AI 接入文档']]) {
+      const b = el('button', 'service-subtab', text);
+      b.type = 'button';
+      b.dataset.subtab = name;
+      b.setAttribute('role', 'tab');
+      b.addEventListener('click', () => switchSubTab(name));
+      subTabs.append(b);
+    }
 
     const infoCard = el('article', 'card service-card');
     const infoHead = el('div', 'resource-head');
@@ -386,9 +415,126 @@
 
     form.append(topRow, filterRow, optRow, actRow, outBox);
     playCard.append(playHead, form);
-    wrap.append(infoCard, playCard);
+    overviewPanel.append(infoCard, playCard);
+
+    const docsCard = el('article', 'card service-docs-card');
+    const docsHead = el('div', 'resource-head');
+    const docsTitle = el('div');
+    docsTitle.append(
+      el('h3', '', 'AI 自动接入文档（Markdown）'),
+      el('p', 'resource-sub', '选择 MCP 或 RESTful 接入说明，点击「一键复制给 AI」后直接粘贴到 AI 对话框即可自动完成配置与调用。')
+    );
+    docsHead.append(docsTitle);
+
+    const docBar = el('div', 'svc-doc-bar');
+    const docSwitch = el('div', 'theme-switch svc-doc-switch');
+    docSwitch.setAttribute('role', 'tablist');
+    docSwitch.setAttribute('aria-label', '选择 AI 接入文档类型');
+    for (const [id, label] of [['mcp', 'MCP 接入说明'], ['rest', 'RESTful 接入说明']]) {
+      const b = el('button', 'theme-btn', label);
+      b.type = 'button';
+      b.dataset.docId = id;
+      b.setAttribute('role', 'tab');
+      b.addEventListener('click', () => {
+        serviceDocId = id;
+        renderServiceDocs();
+      });
+      docSwitch.append(b);
+    }
+
+    const docOps = el('div', 'svc-doc-ops');
+    const viewSwitch = el('div', 'theme-switch');
+    viewSwitch.setAttribute('role', 'group');
+    viewSwitch.setAttribute('aria-label', '文档展示方式');
+    for (const [mode, label] of [['preview', '预览'], ['raw', 'Markdown 源码']]) {
+      const b = el('button', 'theme-btn', label);
+      b.type = 'button';
+      b.dataset.docView = mode;
+      b.addEventListener('click', () => {
+        serviceDocView = mode;
+        renderServiceDocs();
+      });
+      viewSwitch.append(b);
+    }
+    const docTokBtn = el('button', 'btn', '显示明文 Token');
+    docTokBtn.type = 'button';
+    docTokBtn.id = 'svc-doc-token-toggle';
+    docTokBtn.addEventListener('click', () => {
+      tokenVisible = !tokenVisible;
+      renderServiceInfo();
+    });
+    const docCopyBtn = el('button', 'btn primary', '一键复制给 AI');
+    docCopyBtn.type = 'button';
+    docCopyBtn.id = 'svc-doc-copy';
+    docCopyBtn.addEventListener('click', () => {
+      if (typeof window.buildServiceDocs !== 'function') return;
+      const docs = window.buildServiceDocs(serviceInfo || {}, { maskToken: false });
+      const active = docs.find(d => d.id === serviceDocId) || docs[0];
+      if (active) copyText(active.markdown, active.label + '（可直接粘贴给 AI）');
+    });
+    docOps.append(viewSwitch, docTokBtn, docCopyBtn);
+    docBar.append(docSwitch, docOps);
+
+    const docHint = el('div', 'svc-doc-hint');
+    docHint.id = 'svc-doc-hint';
+    const docPreview = el('div', 'svc-doc-preview');
+    docPreview.id = 'svc-doc-preview';
+    const docRaw = el('pre', 'svc-doc-raw');
+    docRaw.id = 'svc-doc-raw';
+
+    docsCard.append(docsHead, docBar, docHint, docPreview, docRaw);
+    docsPanel.append(docsCard);
+
+    wrap.append(subTabs, overviewPanel, docsPanel);
+    switchSubTab(serviceSubTab);
     syncPreview();
+    renderServiceDocs();
     return wrap;
+  }
+  function renderServiceDocs() {
+    if (typeof window.buildServiceDocs !== 'function') return;
+    const docs = window.buildServiceDocs(serviceInfo || {}, { maskToken: !tokenVisible });
+    const active = docs.find(d => d.id === serviceDocId) || docs[0];
+    if (!active) return;
+
+    for (const b of panel.querySelectorAll('.svc-doc-switch button[data-doc-id]')) {
+      const on = b.dataset.docId === active.id;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    }
+    for (const b of panel.querySelectorAll('button[data-doc-view]')) {
+      const on = b.dataset.docView === serviceDocView;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    }
+    const tokBtn = $('#svc-doc-token-toggle');
+    if (tokBtn) {
+      const hasToken = !!(serviceInfo && serviceInfo.token);
+      tokBtn.hidden = !hasToken;
+      tokBtn.textContent = tokenVisible ? '隐藏明文 Token' : '显示明文 Token';
+    }
+    const hint = $('#svc-doc-hint');
+    if (hint) {
+      const tokTip = serviceInfo && serviceInfo.token && !tokenVisible ? '（预览已脱敏，点击「一键复制给 AI」时会自动填入真实 Token）' : '';
+      hint.textContent = active.summary + tokTip;
+    }
+    const preview = $('#svc-doc-preview');
+    const raw = $('#svc-doc-raw');
+    if (preview && raw) {
+      const showRaw = serviceDocView === 'raw';
+      preview.hidden = showRaw;
+      raw.hidden = !showRaw;
+      if (showRaw) {
+        raw.textContent = active.markdown;
+      } else {
+        preview.replaceChildren();
+        if (typeof renderMarkdown === 'function') {
+          renderMarkdown(preview, active.markdown, () => {}, false);
+        } else {
+          preview.textContent = active.markdown;
+        }
+      }
+    }
   }
   async function loadServiceInfo() {
     try {
@@ -409,7 +555,7 @@
     const meta = $('#svc-meta');
     if (meta) {
       meta.replaceChildren();
-      const masked = s.token ? (tokenVisible ? s.token : s.token.slice(0, 6) + '••••••••••••' + s.token.slice(-4)) : '未启用';
+      const masked = s.token ? (tokenVisible ? s.token : (typeof window.maskServiceToken === 'function' ? window.maskServiceToken(s.token) : s.token.slice(0, 6) + '••••••••••••' + s.token.slice(-4))) : '未启用';
       const rows = [
         ['RESTful 地址', s.rest_base, s.rest_base],
         ['参数规范', s.schema_url || (s.rest_base + '/schema'), s.schema_url || (s.rest_base + '/schema')],
@@ -522,6 +668,7 @@
       }
       refGrid.append(left, right);
     }
+    renderServiceDocs();
   }
   function fmtBytes(n) {
     n = Number(n) || 0;

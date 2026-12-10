@@ -404,3 +404,36 @@ func TestPreviewBody(t *testing.T) {
 		}
 	}
 }
+
+func TestWebStaticAssetsServed(t *testing.T) {
+	dir := t.TempDir()
+	db, e := openStore(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	r, e := os.OpenRoot(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	h := webHandler(r, db, "1001")
+
+	htmlBytes, e := webFiles.ReadFile("web/index.html")
+	if e != nil {
+		t.Fatal(e)
+	}
+	html := string(htmlBytes)
+	for _, asset := range []string{"/app.js", "/admin.js", "/markdown.js", "/service_docs.js", "/theme.js", "/style.css", "/favicon.svg"} {
+		if !strings.Contains(html, asset) {
+			t.Fatalf("index.html 未引用静态资源 %s", asset)
+		}
+		req := httptest.NewRequest("GET", "http://127.0.0.1"+asset, nil)
+		req.Host = "127.0.0.1:52745"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 200 || w.Body.Len() == 0 {
+			t.Fatalf("GET %s = %d (len=%d)", asset, w.Code, w.Body.Len())
+		}
+	}
+}

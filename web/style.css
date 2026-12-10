@@ -473,7 +473,33 @@ mark.hl { background: var(--hl-bg); color: var(--hl-text); border-radius: 3px; p
 .compress-error { font-size: 12.5px; color: var(--danger); }
 
 /* Open Service Panel (RESTful & MCP) */
-.service-wrap { display: flex; flex-direction: column; gap: 16px; }
+.service-wrap { display: flex; flex-direction: column; gap: 14px; }
+.service-subtabs { display: inline-flex; align-self: flex-start; gap: 3px; padding: 3px; border-radius: 9px; background: var(--bg-control); border: 1px solid var(--border-subtle); }
+.service-subtab { border: 0; background: transparent; border-radius: 6px; padding: 5px 12px; font: inherit; font-size: 12px; color: var(--text-secondary); cursor: pointer; transition: background .15s, color .15s; }
+.service-subtab:hover { color: var(--text-primary); }
+.service-subtab.active { background: var(--bg-control-active); color: var(--accent-ink); font-weight: 600; box-shadow: var(--shadow-pill); }
+.service-subpanel { display: flex; flex-direction: column; gap: 16px; }
+.service-subpanel[hidden] { display: none; }
+
+.svc-doc-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--border-subtle); }
+.svc-doc-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.svc-doc-hint { font-size: 12px; color: var(--text-muted); line-height: 1.55; margin: 10px 0 12px; }
+.svc-doc-preview { padding: 16px 18px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border-subtle); color: var(--text-primary); font-size: 13px; line-height: 1.65; max-height: 620px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.svc-doc-preview[hidden] { display: none; }
+.svc-doc-preview .md-heading { font-weight: 650; color: var(--text-primary); margin: 16px 0 8px; }
+.svc-doc-preview .md-heading[data-level="1"] { font-size: 17px; margin-top: 0; padding-bottom: 8px; border-bottom: 1px solid var(--border-subtle); }
+.svc-doc-preview .md-heading[data-level="2"] { font-size: 14.5px; }
+.svc-doc-preview .md-heading[data-level="3"] { font-size: 13px; color: var(--accent-ink); }
+.svc-doc-preview p { margin: 0 0 8px; }
+.svc-doc-preview ul, .svc-doc-preview ol { margin: 0 0 10px; padding-left: 20px; }
+.svc-doc-preview li { margin: 4px 0; }
+.svc-doc-preview code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--bg-quote); border: 1px solid var(--border-subtle); color: var(--text-primary); }
+.svc-doc-preview pre { margin: 8px 0 12px; padding: 11px 13px; border-radius: 8px; background: var(--bg-quote); border: 1px solid var(--border-subtle); overflow: auto; font-size: 12px; line-height: 1.5; }
+.svc-doc-preview pre code { padding: 0; border: 0; background: transparent; font-size: inherit; }
+.svc-doc-preview .md-table-wrap { margin: 8px 0 12px; }
+.svc-doc-preview .md-table-wrap th, .svc-doc-preview .md-table-wrap td { padding: 6px 10px; text-align: left; }
+.svc-doc-raw { margin: 0; padding: 14px 16px; border-radius: 10px; background: var(--bg-quote); border: 1px solid var(--border-subtle); color: var(--text-primary); font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; line-height: 1.6; max-height: 620px; overflow: auto; white-space: pre-wrap; word-break: break-word; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.svc-doc-raw[hidden] { display: none; }
 .service-stat { font-size: 12px; color: var(--text-muted); background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 4px 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .service-meta { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: 10px; overflow: hidden; background: var(--bg-input); }
 .svc-meta-row { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 12px; }
