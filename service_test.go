@@ -203,7 +203,8 @@ func TestMCPHTTPAndStdio(t *testing.T) {
 	}
 
 	rec = postMCP(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "get_person_recent_messages") || !strings.Contains(rec.Body.String(), "get_group_recent_messages") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "get_person_recent_messages") || !strings.Contains(rec.Body.String(), "get_group_recent_messages") ||
+		!strings.Contains(rec.Body.String(), "get_forwarded_record") {
 		t.Fatalf("tools/list 失败: %d %s", rec.Code, rec.Body.String())
 	}
 

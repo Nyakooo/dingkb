@@ -49,6 +49,14 @@ type loadedCard struct {
 		Items []cardNode `json:"items"`
 	} `json:"dataContent"`
 }
+
+type loadedCalendarCard struct {
+	ID       json.Number `json:"CARD_INSTANCE_ID"`
+	Modified int64       `json:"CARD_MODIFIED_AT"`
+	Calendar json.Number `json:"calendarId"`
+	Title    string      `json:"title"`
+	Desc     string      `json:"desc"`
+}
 type cardResult struct {
 	Raw              string
 	Modified         int64
@@ -210,7 +218,8 @@ func findCardObjects(data []byte, wanted map[string]bool, out map[string]cardRes
 		}
 		if i >= 0 && data[i] == '{' {
 			acceptCardObject(data[i:], wanted, out)
-		} else if bytes.HasPrefix(data[keyPos:], []byte(`"dataContent"`)) {
+		} else if bytes.HasPrefix(data[keyPos:], []byte(`"dataContent"`)) ||
+			bytes.HasPrefix(data[keyPos:], []byte(`"CARD_INSTANCE_ID"`)) {
 			// The first property may vary; try nearby enclosing objects, bounded
 			// so unrelated client data cannot trigger an unbounded search.
 			start := max(0, keyPos-4096)
@@ -230,11 +239,31 @@ func findCardObjects(data []byte, wanted map[string]bool, out map[string]cardRes
 func acceptCardObject(data []byte, wanted map[string]bool, out map[string]cardResult) bool {
 	var c loadedCard
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	if decoder.Decode(&c) != nil || !wanted[c.ID.String()] || len(c.Data.Items) == 0 {
+	if decoder.Decode(&c) != nil || !wanted[c.ID.String()] {
 		return false
 	}
-	text := cardText(c.Data.Items)
-	candidate := cardResult{Raw: string(data[:int(decoder.InputOffset())]), Modified: c.Modified, Text: text, Complete: text != "" && cardNodesComplete(c.Data.Items)}
+	candidate := cardResult{Modified: c.Modified}
+	switch {
+	case len(c.Data.Items) > 0:
+		candidate.Raw = string(data[:int(decoder.InputOffset())])
+		candidate.Text = cardText(c.Data.Items)
+		candidate.Complete = candidate.Text != "" && cardNodesComplete(c.Data.Items)
+	default:
+		var calendar loadedCalendarCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &calendar) != nil ||
+			calendar.Calendar == "" || strings.TrimSpace(calendar.Title) == "" || strings.TrimSpace(calendar.Desc) == "" {
+			return false
+		}
+		// Calendar cards carry their text directly. Cache only the fields
+		// needed to rebuild the message, without the client's action data.
+		raw, err := json.Marshal(calendar)
+		if err != nil {
+			return false
+		}
+		candidate.Raw = string(raw)
+		candidate.Text = strings.TrimSpace(calendar.Title) + "\n\n" + strings.TrimSpace(calendar.Desc)
+		candidate.Complete = true
+	}
 	old, ok := out[c.ID.String()]
 	if !ok || candidate.Modified > old.Modified || (candidate.Modified == old.Modified && candidate.Complete && !old.Complete) {
 		out[c.ID.String()] = candidate

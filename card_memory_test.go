@@ -30,6 +30,24 @@ func TestLoadedCardParsing(t *testing.T) {
 	}
 }
 
+func TestCalendarCommentCard(t *testing.T) {
+	payload := []byte(`noise {"title":"普通摘要","desc":"普通正文","CARD_INSTANCE_ID":74} {"assistSend":"1","desc":"会议推迟15分钟","calendarId":"42","CARD_INSTANCE_ID":73,"CARD_MODIFIED_AT":10,"title":"有人评论了日程","jumpUrl":"dingtalk://test"} tail`)
+	found := map[string]cardResult{}
+	findCardObjects(payload, map[string]bool{"73": true, "74": true}, found)
+	card := found["73"]
+	if !card.Complete || card.Modified != 10 || card.Text != "有人评论了日程\n\n会议推迟15分钟" {
+		t.Fatalf("unexpected calendar card: %+v", card)
+	}
+	if len(found) != 1 || strings.Contains(card.Raw, "jumpUrl") {
+		t.Fatal("unexpected card or action data in the cache")
+	}
+	reloaded := map[string]cardResult{}
+	findCardObjects([]byte(card.Raw), map[string]bool{"73": true}, reloaded)
+	if reloaded["73"] != card {
+		t.Fatal("calendar card did not survive cache reload")
+	}
+}
+
 func TestLoadedCardsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

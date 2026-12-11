@@ -283,19 +283,23 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,'') FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type=1500 THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
 	for rows.Next() {
 		var m storedMessage
-		var reactions string
+		var reactions, rawForward string
 		var notice int
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo); e != nil {
+		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo, &rawForward); e != nil {
 			rows.Close()
 			return out, e
 		}
 		m.Notice = notice != 0
+		if rawForward != "" {
+			record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
+			m.Body, m.ForwardedSummary = record.Title, record.Summary
+		}
 		if reactions != "" {
 			_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 		}
@@ -379,6 +383,19 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		v.SelfUID = uid
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("GET /api/forwarded", func(w http.ResponseWriter, r *http.Request) {
+		record, err := readForwardedRecord(r.Context(), db, r.URL.Query().Get("id"), r.URL.Query().Get("key"))
+		if err == sql.ErrNoRows {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			http.Error(w, "读取转发记录失败", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(record)
 	})
 	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -494,6 +511,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		mux.ServeHTTP(w, r)
 	})
 }
+
 // isSmallLocalImage 判断本地缓存的图片是否缺失或仅为小尺寸缩略图，以决定放大时是否尝试动态拉取远程高清原图。
 func isSmallLocalImage(root *os.Root, relPath string) bool {
 	if relPath == "" || !fs.ValidPath(relPath) || strings.ContainsAny(relPath, `\:`) {

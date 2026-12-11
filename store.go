@@ -30,17 +30,18 @@ type storedReaction struct {
 	Users []string `json:"users,omitempty"`
 }
 type storedMessage struct {
-	Key          string           `json:"key"`
-	Conversation string           `json:"conversation_id"`
-	Sender       string           `json:"sender"`
-	SenderID     string           `json:"sender_id"`
-	Timestamp    int64            `json:"timestamp"`
-	Body         string           `json:"body"`
-	ContentType  int              `json:"content_type,omitempty"`
-	Notice       bool             `json:"notice,omitempty"`
-	ReplyTo      string           `json:"reply_to,omitempty"`
-	Reactions    []storedReaction `json:"reactions,omitempty"`
-	Assets       []storedAsset    `json:"assets"`
+	Key              string           `json:"key"`
+	Conversation     string           `json:"conversation_id"`
+	Sender           string           `json:"sender"`
+	SenderID         string           `json:"sender_id"`
+	Timestamp        int64            `json:"timestamp"`
+	Body             string           `json:"body"`
+	ForwardedSummary string           `json:"forwarded_summary,omitempty"`
+	ContentType      int              `json:"content_type,omitempty"`
+	Notice           bool             `json:"notice,omitempty"`
+	ReplyTo          string           `json:"reply_to,omitempty"`
+	Reactions        []storedReaction `json:"reactions,omitempty"`
+	Assets           []storedAsset    `json:"assets"`
 }
 
 func openStore(root string) (*sql.DB, error) {

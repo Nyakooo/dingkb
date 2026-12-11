@@ -15,7 +15,7 @@
     },
     {
       name: 'query_messages',
-      description: '按多维度条件过滤查询本地钉钉聊天记录（支持会话名、发送人、关键词、相对/绝对时间范围、排序与条数）。',
+      description: '按会话、发送人、正文关键词或时间查询本地钉钉聊天记录。已同步的日历评论在 body 中。合并转发的 content_type 为 1500，可用 get_forwarded_record 读取内层消息。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -30,6 +30,18 @@
           include_notice: { type: 'boolean', default: false, description: '是否包含系统通知，默认 false' },
           limit: { type: 'integer', default: 50, description: '返回条数上限，默认 50，最大 200' },
           order: { type: 'string', enum: ['desc', 'asc'], default: 'desc', description: '排序：desc（最新在前，默认）或 asc（时间正序）' },
+        },
+      },
+    },
+    {
+      name: 'get_forwarded_record',
+      description: '展开合并转发，读取标题、摘要和原始消息的发送者、UID、毫秒时间戳与正文。',
+      inputSchema: {
+        type: 'object',
+        required: ['conversation_id', 'key'],
+        properties: {
+          conversation_id: { type: 'string', description: '外层转发消息所在的会话 ID' },
+          key: { type: 'string', description: '外层转发消息的 key' },
         },
       },
     },
@@ -230,6 +242,7 @@
     lines.push('2. 配置生效后，调用 `list_conversations`（参数 `{"limit": 5}`）验证连通性。');
     lines.push('3. 若返回连接失败（Connection Refused），提示我先运行 `dingkb start` 或在 DingKB 网页「后台管理」中启动后台服务。');
     lines.push('4. 后续查询聊天记录时，优先使用 `get_person_recent_messages`（按人）、`get_group_recent_messages`（按群）或 `query_messages`（多条件/关键词检索）。');
+    lines.push('5. 遇到 `content_type: 1500` 的合并转发，将该条消息的 `conversation_id` 和 `key` 传给 `get_forwarded_record`，获取原始消息列表。关键词查询匹配外层消息正文，可在展开后检索内层文本。');
 
     return lines.join('\n');
   }

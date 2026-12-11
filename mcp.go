@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -54,7 +55,7 @@ func mcpToolDefinitions() []mcpToolDef {
 		},
 		{
 			Name:        "query_messages",
-			Description: "按多维度条件过滤查询本地钉钉聊天记录（支持会话名、发送人、关键词、相对/绝对时间范围、排序与条数）。",
+			Description: "按会话、发送人、正文关键词或时间查询本地钉钉聊天记录。已同步的日历评论在 body 中。合并转发的 content_type 为 1500，可用 get_forwarded_record 读取内层消息。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -69,6 +70,18 @@ func mcpToolDefinitions() []mcpToolDef {
 					"include_notice":  map[string]any{"type": "boolean", "default": false, "description": "是否包含系统通知，默认 false"},
 					"limit":           map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "返回条数上限，默认 50，最大 200"},
 					"order":           map[string]any{"type": "string", "enum": []string{"desc", "asc"}, "default": "desc", "description": "排序：desc（最新在前，默认）或 asc（时间正序）"},
+				},
+			},
+		},
+		{
+			Name:        "get_forwarded_record",
+			Description: "展开一条合并转发的聊天记录，返回标题、摘要和原始消息的发送者、UID、毫秒时间戳及正文。conversation_id 和 key 来自消息查询结果。",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"conversation_id", "key"},
+				"properties": map[string]any{
+					"conversation_id": map[string]any{"type": "string", "description": "外层转发消息所在的会话 ID"},
+					"key":             map[string]any{"type": "string", "description": "外层转发消息的 key"},
 				},
 			},
 		},
@@ -166,6 +179,23 @@ func handleMCPCallTool(db *sql.DB, rawParams json.RawMessage) (any, *mcpError) {
 			return mcpToolResult(map[string]string{"error": err.Error()}, true), nil
 		}
 		return mcpToolResult(res, false), nil
+
+	case "get_forwarded_record":
+		var in struct {
+			ConversationID string `json:"conversation_id"`
+			Key            string `json:"key"`
+		}
+		if err := json.Unmarshal(args, &in); err != nil || strings.TrimSpace(in.ConversationID) == "" || strings.TrimSpace(in.Key) == "" {
+			return mcpToolResult(map[string]string{"error": "请提供 conversation_id 和 key"}, true), nil
+		}
+		record, err := readForwardedRecord(context.Background(), db, in.ConversationID, in.Key)
+		if err == sql.ErrNoRows {
+			return mcpToolResult(map[string]string{"error": "该会话中未找到对应的合并转发消息"}, true), nil
+		}
+		if err != nil {
+			return mcpToolResult(map[string]string{"error": "读取转发记录失败"}, true), nil
+		}
+		return mcpToolResult(record, false), nil
 
 	case "get_person_recent_messages":
 		var in struct {

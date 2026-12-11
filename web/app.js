@@ -5,7 +5,166 @@ async function api(path){const r=await fetch(path);if(!r.ok)throw new Error('读
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
 function clean(){for(const u of urls)URL.revokeObjectURL(u);urls=[];content.replaceChildren();visibleCount=0}
 function showEmpty(text){clean();const d=el('div','empty');d.append(el('h2','',text));content.append(d)}
-function renderList(items){matches=items;items=items.filter(c=>category==='all'||c.kind===category);list.replaceChildren();count.textContent=items.length+' 个';if(!items.length){list.append(el('div','hint',search.value.trim()?'没有找到匹配的会话':'这个分类暂无会话'));return}for(const c of items){const b=el('button','conversation'+(selected===c.id?' active':'')),av=avatarEl(avatarText(c.name,c.kind==='群聊'),c.avatar_id,'sender-color-'+senderColor(c.name)),body=el('div','conv-body'),top=el('div','conv-top');top.append(el('span','conv-name',c.name),el('span','conv-date',convTime(c.latest)));body.append(top,el('div','conv-meta',(c.kind==='群聊'?'群聊':'单聊')+' · '+c.count+' 条消息'));if(c.preview)body.append(el('div','conv-preview',c.preview));b.append(av,body);b.addEventListener('click',()=>{const q=search.value.trim();if(c.id!==selected)open(c,q,true);else if(q){chatSearchInherited=true;chatSearchEl.value=q;runChatSearch(q)}});list.append(b)}}
+const pinPreferenceKey = 'dingkb-sidebar-pins';
+const pinnedConversations = new Set();
+let pinsCollapsed = false;
+try {
+  const saved = JSON.parse(localStorage.getItem(pinPreferenceKey));
+  if (Array.isArray(saved?.ids)) {
+    for (const id of saved.ids) if (typeof id === 'string') pinnedConversations.add(id);
+  }
+  pinsCollapsed = saved?.collapsed === true;
+} catch {}
+
+function savePins() {
+  try {
+    localStorage.setItem(pinPreferenceKey, JSON.stringify({
+      ids: [...pinnedConversations], collapsed: pinsCollapsed
+    }));
+  } catch {}
+}
+
+const conversationMenu = el('div', 'conversation-menu');
+const conversationMenuAction = el('button', 'conversation-menu-action');
+conversationMenu.hidden = true;
+conversationMenu.setAttribute('role', 'menu');
+conversationMenu.setAttribute('aria-label', '会话操作');
+conversationMenuAction.type = 'button';
+conversationMenuAction.setAttribute('role', 'menuitem');
+conversationMenu.append(conversationMenuAction);
+document.body.append(conversationMenu);
+let menuConversation, menuAnchor;
+
+function closeConversationMenu(restoreFocus = false) {
+  if (conversationMenu.hidden) return;
+  conversationMenu.hidden = true;
+  menuAnchor?.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) menuAnchor?.focus({preventScroll: true});
+  menuAnchor = menuConversation = null;
+}
+
+function openConversationMenu(conversation, anchor, x, y) {
+  closeConversationMenu();
+  menuConversation = conversation;
+  menuAnchor = anchor;
+  anchor.setAttribute('aria-expanded', 'true');
+  conversationMenuAction.textContent = pinnedConversations.has(conversation.id) ? '取消置顶' : '置顶';
+  conversationMenu.hidden = false;
+  const viewport = document.documentElement;
+  const padding = 6;
+  conversationMenu.style.left = Math.max(padding, Math.min(x, viewport.clientWidth - conversationMenu.offsetWidth - padding)) + 'px';
+  conversationMenu.style.top = Math.max(padding, Math.min(y, viewport.clientHeight - conversationMenu.offsetHeight - padding)) + 'px';
+  conversationMenuAction.focus({preventScroll: true});
+}
+
+conversationMenuAction.addEventListener('click', () => {
+  if (!menuConversation) return;
+  const {id} = menuConversation;
+  closeConversationMenu();
+  if (pinnedConversations.has(id)) pinnedConversations.delete(id);
+  else {
+    pinnedConversations.add(id);
+    pinsCollapsed = false;
+  }
+  savePins();
+  renderList(matches);
+  list.querySelector('[data-conversation="' + CSS.escape(id) + '"] .conversation')?.focus();
+});
+conversationMenu.addEventListener('keydown', event => {
+  if (event.key === 'Escape' || event.key === 'Tab') {
+    if (event.key === 'Escape') event.preventDefault();
+    closeConversationMenu(true);
+  }
+  event.stopPropagation();
+});
+document.addEventListener('pointerdown', event => {
+  if (!conversationMenu.contains(event.target)) closeConversationMenu();
+});
+list.addEventListener('scroll', () => closeConversationMenu());
+window.addEventListener('resize', () => closeConversationMenu());
+
+function conversationRow(c) {
+  const row = el('div', 'conversation-row');
+  const button = el('button', 'conversation' + (selected === c.id ? ' active' : ''));
+  button.type = 'button';
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-expanded', 'false');
+  const avatar = avatarEl(avatarText(c.name, c.kind === '群聊'), c.avatar_id, 'sender-color-' + senderColor(c.name));
+  const body = el('div', 'conv-body');
+  const top = el('div', 'conv-top');
+  top.append(el('span', 'conv-name', c.name), el('span', 'conv-date', convTime(c.latest)));
+  body.append(top, el('div', 'conv-meta', (c.kind === '群聊' ? '群聊' : '单聊') + ' · ' + c.count + ' 条消息'));
+  if (c.preview) body.append(el('div', 'conv-preview', c.preview));
+  button.append(avatar, body);
+  button.addEventListener('click', () => {
+    const q = search.value.trim();
+    if (c.id !== selected) open(c, q, true);
+    else if (q) {
+      chatSearchInherited = true;
+      chatSearchEl.value = q;
+      runChatSearch(q);
+    }
+  });
+  button.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    openConversationMenu(c, button, event.clientX, event.clientY);
+  });
+  button.addEventListener('keydown', event => {
+    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+    event.preventDefault();
+    const {left, bottom} = button.getBoundingClientRect();
+    openConversationMenu(c, button, left, bottom);
+  });
+  row.dataset.conversation = c.id;
+  row.append(button);
+  return row;
+}
+
+function renderList(items) {
+  closeConversationMenu();
+  matches = items;
+  const visible = items.filter(c => category === 'all' || c.kind === category);
+  list.replaceChildren();
+  count.textContent = visible.length + ' 个';
+  if (!visible.length) {
+    list.append(el('div', 'hint', search.value.trim() ? '没有找到匹配的会话' : '这个分类暂无会话'));
+    return;
+  }
+  const pinned = visible.filter(c => pinnedConversations.has(c.id));
+  const recent = visible.filter(c => !pinnedConversations.has(c.id));
+  if (pinned.length) {
+    const toggle = el('button', 'pinned-toggle');
+    const rows = el('div', 'pinned-conversations');
+    const label = el('span');
+    const chevron = el('span', 'pinned-chevron');
+    chevron.setAttribute('aria-hidden', 'true');
+    rows.id = 'pinned-conversations';
+    toggle.type = 'button';
+    toggle.setAttribute('aria-controls', rows.id);
+    toggle.append(label, chevron);
+    const searching = Boolean(search.value.trim());
+    let collapsed = pinsCollapsed && !searching;
+    const update = () => {
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      toggle.setAttribute('aria-label', (collapsed ? '展开' : '折叠') + '置顶会话');
+      rows.hidden = collapsed;
+      label.textContent = '置顶会话 · ' + pinned.length;
+    };
+    update();
+    toggle.addEventListener('click', () => {
+      collapsed = !collapsed;
+      if (!searching) {
+        pinsCollapsed = collapsed;
+        savePins();
+      }
+      update();
+    });
+    for (const c of pinned) rows.append(conversationRow(c));
+    list.append(toggle, rows);
+    if (recent.length) list.append(el('div', 'recent-conversations-label', '最近会话'));
+  }
+  for (const c of recent) list.append(conversationRow(c));
+}
 function senderColor(name){let hash=2166136261;for(const ch of name.normalize('NFC')){hash^=ch.codePointAt(0);hash=Math.imul(hash,16777619)}return (hash>>>0)%16}
 function avatarText(name,group){let s=(name||'').normalize('NFC');if(!group)s=s.replace(/[（(][^）)]*[）)]/g,'');s=s.replace(/^[\s\p{P}\p{S}]+/u,'').replace(/[\s\p{P}\p{S}]+$/u,'');const chars=Array.from(s);if(!chars.length)return '聊';if(/[\u3400-\u9fff]/.test(chars[0])&&chars.length>1)return (group?chars.slice(0,2):chars.slice(-2)).join('');return chars.slice(0,2).join('').toUpperCase()}
 const observer=new IntersectionObserver(entries=>{for(const entry of entries){if(!entry.isIntersecting)continue;observer.unobserve(entry.target);const id=entry.target.dataset.asset;if(id)loadAsset(id,true,entry.target)}},{root:content,rootMargin:'250px'});
@@ -21,8 +180,129 @@ function reactionIcon(name){return reactionIcons[name]||reactionIcons[String(nam
 function reactionsNode(items){if(!items||!items.length)return null;const wrap=el('div','reactions');for(const r of items){const chip=el('span','reaction'),icon=reactionIcon(r.name),users=(r.users||[]).filter(Boolean);chip.append(el('span','reaction-icon',icon||r.name));if(users.length){chip.append(el('span','reaction-users',users.slice(0,3).join('、')+(users.length>3?' 等'+users.length+'人':'')));chip.title=users.join('、')}else{if(r.count>1)chip.append(el('span','reaction-count','×'+r.count));chip.title=r.name}wrap.append(chip)}return wrap}
 function avatarEl(text,id,cls,zoom){const av=el('div','avatar'+(cls?' '+cls:''),text);if(id){const img=el('img','avatar-img');img.alt='';img.loading='lazy';img.src='/api/avatar?id='+encodeURIComponent(id);img.addEventListener('error',()=>img.remove());if(zoom){av.classList.add('zoomable');img.title='点击预览头像';img.addEventListener('click',()=>openLightbox(img.src))}av.append(img)}return av}
 function avatarNode(m){return avatarEl(avatarText(m.sender,false),m.sender_id,null,true)}
+function calendarCardParts(message) {
+  if (message.content_type !== 2950 || message.sender !== '日历助手') return null;
+  const separator = message.body.indexOf('\n\n');
+  if (separator < 0) return null;
+  const title = message.body.slice(0, separator).trim();
+  const detail = message.body.slice(separator + 2).trim();
+  return title && detail ? {title, detail} : null;
+}
+function forwardedCard(message) {
+  const card = el('button', 'forwarded-card');
+  card.type = 'button';
+  card.setAttribute('aria-haspopup', 'dialog');
+  card.append(el('strong', 'forwarded-title', message.body || '聊天记录'));
+  if (message.forwarded_summary) {
+    card.append(el('span', 'forwarded-summary', message.forwarded_summary));
+  }
+  card.append(el('span', 'forwarded-action', '查看聊天记录 ›'));
+  card.addEventListener('click', () => openForwardedRecord(message));
+  return card;
+}
+
+function forwardedTime(timestamp, showDay = true) {
+  const time = el('time', '', (showDay ? dateLabel(timestamp) + ' ' : '') + hmTime(timestamp));
+  time.dateTime = new Date(timestamp).toISOString();
+  time.title = fullTime(timestamp);
+  return time;
+}
+
+function forwardedEntries(messages) {
+  const entries = document.createDocumentFragment();
+  let first = Infinity, last = 0;
+  for (const {timestamp} of messages) {
+    if (!timestamp) continue;
+    first = Math.min(first, timestamp);
+    last = Math.max(last, timestamp);
+  }
+  if (last) {
+    const range = el('div', 'date-divider forwarded-range');
+    const label = el('span');
+    label.append(forwardedTime(first));
+    if (first !== last && fullTime(first).slice(0, 16) !== fullTime(last).slice(0, 16)) {
+      label.append(' – ', forwardedTime(last, dateKey(first) !== dateKey(last)));
+    }
+    range.append(label);
+    entries.append(range);
+  }
+  let previous, stack;
+  for (const entry of messages) {
+    const sameSender = previous && (entry.sender_id || previous.sender_id
+      ? entry.sender_id === previous.sender_id
+      : entry.sender === previous.sender);
+    const interval = previous ? entry.timestamp - previous.timestamp : NaN;
+    const sameGroup = sameSender && entry.timestamp && previous.timestamp &&
+      interval >= 0 && interval <= 5 * 60 * 1000 && dateKey(entry.timestamp) === dateKey(previous.timestamp);
+    if (!sameGroup) {
+      const color = 'sender-color-' + senderColor(entry.sender);
+      const group = el('article', 'forwarded-group ' + color);
+      const avatar = avatarEl(avatarText(entry.sender, false), entry.sender_id);
+      const meta = el('header', 'forwarded-meta');
+      meta.append(el('strong', '', entry.sender));
+      if (entry.timestamp) meta.append(forwardedTime(entry.timestamp));
+      stack = el('div', 'forwarded-stack');
+      stack.append(meta);
+      group.append(avatar, stack);
+      entries.append(group);
+    }
+    const text = el('div', 'bubble forwarded-text');
+    if (entry.timestamp) text.title = fullTime(entry.timestamp);
+    if (entry.markdown) {
+      renderMarkdown(text, entry.body, (name, image, node) => {
+        node.textContent = image ? '图片未缓存' : name;
+      });
+    } else {
+      text.textContent = entry.body;
+    }
+    stack.append(text);
+    previous = entry;
+  }
+  return entries;
+}
+
+async function openForwardedRecord(message) {
+  const dialog = el('dialog', 'forwarded-dialog');
+  const heading = el('h2', '', message.body || '聊天记录');
+  heading.id = 'forwarded-record-title';
+  dialog.setAttribute('aria-labelledby', heading.id);
+  const header = el('header', 'forwarded-header');
+  const close = el('button', 'forwarded-close', '×');
+  close.type = 'button';
+  close.setAttribute('aria-label', '关闭聊天记录');
+  close.addEventListener('click', () => dialog.close());
+  const body = el('section', 'forwarded-entries');
+  const status = el('p', 'forwarded-status', '正在读取聊天记录…');
+  status.setAttribute('role', 'status');
+  body.append(status);
+  header.append(heading, close);
+  dialog.append(header, body);
+  const controller = new AbortController();
+  dialog.addEventListener('close', () => {
+    controller.abort();
+    dialog.remove();
+  }, {once: true});
+  dialog.addEventListener('keydown', event => event.stopPropagation());
+  document.body.append(dialog);
+  dialog.showModal();
+  try {
+    const query = new URLSearchParams({id: message.conversation_id, key: message.key});
+    const response = await fetch('/api/forwarded?' + query, {signal: controller.signal});
+    if (!response.ok) throw new Error('读取失败');
+    const record = await response.json();
+    if (!dialog.open) return;
+    heading.textContent = record.title || heading.textContent;
+    if (!record.messages?.length) {
+      status.textContent = '本地记录中暂无可读取的转发详情';
+      return;
+    }
+    body.replaceChildren(forwardedEntries(record.messages));
+  } catch {
+    if (dialog.open) status.textContent = '读取聊天记录失败，请关闭后重试';
+  }
+}
 function noticeNode(m){const hint=/仅你可见/.test(m.body);const row=el('div','notice'+(hint?' notice-hint':'')),body=el('div','notice-body');row.dataset.key=m.key;renderMarkdown(body,m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){node.append(assetNode(a))}else{node.textContent=name}});row.append(body);return row}
-function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);renderMarkdown(bubble,m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
+function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}if(m.content_type===1500){bubble.classList.add('forwarded-bubble');bubble.append(forwardedCard(m))}else renderMarkdown(body,calendar?calendar.detail:m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
 function pad2(n){return String(n).padStart(2,'0')}
 function hmTime(ts){const d=new Date(ts);return pad2(d.getHours())+':'+pad2(d.getMinutes())}
 function fullTime(ts){const d=new Date(ts);return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`}

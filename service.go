@@ -41,6 +41,8 @@ type serviceMessage struct {
 	Timestamp        int64            `json:"timestamp"`
 	Time             string           `json:"time"`
 	Body             string           `json:"body"`
+	ContentType      int              `json:"content_type,omitempty"`
+	ForwardedSummary string           `json:"forwarded_summary,omitempty"`
 	Notice           bool             `json:"notice,omitempty"`
 	Reactions        []storedReaction `json:"reactions,omitempty"`
 	Assets           []serviceAsset   `json:"assets,omitempty"`
@@ -64,6 +66,28 @@ type messageQueryResult struct {
 	Messages []serviceMessage `json:"messages"`
 	Count    int              `json:"count"`
 	HasMore  bool             `json:"has_more"`
+}
+
+const serviceMessageSelect = `SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0),m.content_type,CASE WHEN m.content_type=1500 THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END `
+
+func scanServiceMessage(rows *sql.Rows) (serviceMessage, error) {
+	var m serviceMessage
+	var reactions, rawForward string
+	var notice int
+	err := rows.Scan(&m.Key, &m.ConversationID, &m.ConversationName, &m.ConversationKind, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice, &m.ContentType, &rawForward)
+	if err != nil {
+		return m, err
+	}
+	m.Time = time.UnixMilli(m.Timestamp).Local().Format("2006-01-02 15:04:05")
+	m.Notice = notice != 0
+	if reactions != "" {
+		_ = json.Unmarshal([]byte(reactions), &m.Reactions)
+	}
+	if rawForward != "" {
+		record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
+		m.ForwardedSummary = record.Summary
+	}
+	return m, nil
 }
 
 func normalizeKind(k string) string {
@@ -311,7 +335,7 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 			clause = " WHERE " + strings.Join(w, " AND ")
 		}
 		a = append(a, limit+1)
-		sqlStr := `SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0) ` + from + clause + ` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`
+		sqlStr := serviceMessageSelect + from + clause + ` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`
 		return sqlStr, a
 	}
 
@@ -325,17 +349,10 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 		return out, err
 	}
 	for rows.Next() {
-		var m serviceMessage
-		var reactions string
-		var notice int
-		if err = rows.Scan(&m.Key, &m.ConversationID, &m.ConversationName, &m.ConversationKind, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice); err != nil {
+		m, err := scanServiceMessage(rows)
+		if err != nil {
 			rows.Close()
 			return out, err
-		}
-		m.Time = time.UnixMilli(m.Timestamp).Local().Format("2006-01-02 15:04:05")
-		m.Notice = notice != 0
-		if reactions != "" {
-			_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 		}
 		out.Messages = append(out.Messages, m)
 	}
@@ -441,22 +458,15 @@ func servicePersonRecentAt(db *sql.DB, name, senderID, scope, since, until, q, o
 			args = append(args, likePattern(q))
 		}
 		args = append(args, limit+1)
-		rows, err := db.Query(`SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE `+strings.Join(where, " AND ")+` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`, args...)
+		rows, err := db.Query(serviceMessageSelect+`FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE `+strings.Join(where, " AND ")+` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
-			var m serviceMessage
-			var reactions string
-			var notice int
-			if err = rows.Scan(&m.Key, &m.ConversationID, &m.ConversationName, &m.ConversationKind, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice); err != nil {
+			m, err := scanServiceMessage(rows)
+			if err != nil {
 				rows.Close()
 				return out, err
-			}
-			m.Time = time.UnixMilli(m.Timestamp).Local().Format("2006-01-02 15:04:05")
-			m.Notice = notice != 0
-			if reactions != "" {
-				_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 			}
 			out.Messages = append(out.Messages, m)
 		}
