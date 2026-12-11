@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // cardInstanceID only identifies the card carried by a message, never guesses from text.
@@ -56,6 +57,66 @@ type loadedCalendarCard struct {
 	Calendar json.Number `json:"calendarId"`
 	Title    string      `json:"title"`
 	Desc     string      `json:"desc"`
+}
+
+type loadedAttendanceReminder struct {
+	ID       json.Number `json:"CARD_INSTANCE_ID"`
+	Modified int64       `json:"CARD_MODIFIED_AT"`
+	Title    string      `json:"title"`
+	Subtitle string      `json:"subTitle"`
+	Text     string      `json:"text"`
+	SendTime string      `json:"sendTime"`
+}
+
+type loadedAttendanceResult struct {
+	ID        json.Number `json:"CARD_INSTANCE_ID"`
+	Modified  int64       `json:"CARD_MODIFIED_AT"`
+	CardTitle string      `json:"cardTitle"`
+	Title     string      `json:"title"`
+	Today     string      `json:"today"`
+	Items     []struct {
+		Title string `json:"title"`
+		Text  string `json:"text"`
+	} `json:"contentList"`
+}
+
+type loadedContentCard struct {
+	ID       json.Number `json:"CARD_INSTANCE_ID"`
+	Modified int64       `json:"CARD_MODIFIED_AT"`
+	Config   struct {
+		Title            string `json:"title"`
+		TitleDescription string `json:"titleDescription"`
+	} `json:"config"`
+	Content  string `json:"content"`
+	Markdown struct {
+		Items []cardNode `json:"items"`
+	} `json:"markdown"`
+}
+
+type loadedLoginCard struct {
+	ID          json.Number `json:"CARD_INSTANCE_ID"`
+	Modified    int64       `json:"CARD_MODIFIED_AT"`
+	LoginTime   string      `json:"loginTime"`
+	LoginDevice string      `json:"loginDevice"`
+	LoginMethod string      `json:"loginMethod"`
+}
+
+type loadedSummaryCard struct {
+	ID       json.Number `json:"CARD_INSTANCE_ID"`
+	Modified int64       `json:"CARD_MODIFIED_AT"`
+	Title    string      `json:"title"`
+	Summary  string      `json:"summary"`
+}
+
+type loadedMeetingCard struct {
+	ID           json.Number `json:"CARD_INSTANCE_ID"`
+	Modified     int64       `json:"CARD_MODIFIED_AT"`
+	Title        string      `json:"title"`
+	Start        int64       `json:"startTime"`
+	Duration     string      `json:"durationMicros"`
+	Creator      string      `json:"creatorNick"`
+	Owner        string      `json:"nonOperatorNick"`
+	SmartSummary string      `json:"smartSummaryContent"`
 }
 type cardResult struct {
 	Raw              string
@@ -203,7 +264,7 @@ func cardNodesComplete(nodes []cardNode) bool {
 func findCardObjects(data []byte, wanted map[string]bool, out map[string]cardResult) {
 	for off := 0; off < len(data); {
 		at := -1
-		for _, key := range [][]byte{[]byte(`"sourceUrl"`), []byte(`"dataContent"`), []byte(`"CARD_INSTANCE_ID"`)} {
+		for _, key := range [][]byte{[]byte(`"sourceUrl"`), []byte(`"dataContent"`), []byte(`"CARD_INSTANCE_ID"`), []byte(`"smartSummaryContent"`)} {
 			if i := bytes.Index(data[off:], key); i >= 0 && (at < 0 || i < at) {
 				at = i
 			}
@@ -219,11 +280,12 @@ func findCardObjects(data []byte, wanted map[string]bool, out map[string]cardRes
 		if i >= 0 && data[i] == '{' {
 			acceptCardObject(data[i:], wanted, out)
 		} else if bytes.HasPrefix(data[keyPos:], []byte(`"dataContent"`)) ||
-			bytes.HasPrefix(data[keyPos:], []byte(`"CARD_INSTANCE_ID"`)) {
+			bytes.HasPrefix(data[keyPos:], []byte(`"CARD_INSTANCE_ID"`)) ||
+			bytes.HasPrefix(data[keyPos:], []byte(`"smartSummaryContent"`)) {
 			// The first property may vary; try nearby enclosing objects, bounded
 			// so unrelated client data cannot trigger an unbounded search.
-			start := max(0, keyPos-4096)
-			for j, attempts := i, 0; j >= start && attempts < 64; j-- {
+			start := max(0, keyPos-65536)
+			for j, attempts := i, 0; j >= start && attempts < 256; j-- {
 				if data[j] == '{' {
 					attempts++
 					if acceptCardObject(data[j:], wanted, out) {
@@ -249,20 +311,129 @@ func acceptCardObject(data []byte, wanted map[string]bool, out map[string]cardRe
 		candidate.Text = cardText(c.Data.Items)
 		candidate.Complete = candidate.Text != "" && cardNodesComplete(c.Data.Items)
 	default:
+		var meeting loadedMeetingCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &meeting) == nil &&
+			strings.TrimSpace(meeting.Title) != "" && strings.TrimSpace(meeting.SmartSummary) != "" &&
+			meeting.Duration != "" {
+			raw, err := json.Marshal(meeting)
+			if err != nil {
+				return false
+			}
+			parts := []string{"AI听记", "**" + strings.TrimSpace(meeting.Title) + "**"}
+			var meta []string
+			if meeting.Start > 0 {
+				meta = append(meta, time.UnixMilli(meeting.Start).Local().Format("2006/01/02 15:04"))
+			}
+			meta = append(meta, "时长 "+strings.TrimSpace(meeting.Duration))
+			if len(meta) > 0 {
+				parts = append(parts, strings.Join(meta, "  "))
+			}
+			owner := strings.TrimSpace(meeting.Owner)
+			if owner == "" {
+				owner = strings.TrimSpace(meeting.Creator)
+			}
+			if owner != "" {
+				parts = append(parts, "所有者："+owner)
+			}
+			parts = append(parts, strings.TrimSpace(meeting.SmartSummary))
+			candidate.Raw = string(raw)
+			candidate.Text = strings.Join(parts, "\n\n")
+			candidate.Complete = meeting.Start > 0 && owner != ""
+			break
+		}
+		var content loadedContentCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &content) == nil &&
+			strings.TrimSpace(content.Config.Title) != "" && strings.TrimSpace(content.Content) != "" {
+			raw, err := json.Marshal(content)
+			if err != nil {
+				return false
+			}
+			parts := []string{strings.TrimSpace(content.Config.Title)}
+			if strings.TrimSpace(content.Config.TitleDescription) != "" {
+				parts = append(parts, strings.TrimSpace(content.Config.TitleDescription))
+			}
+			parts = append(parts, strings.TrimSpace(content.Content))
+			candidate.Raw = string(raw)
+			candidate.Text = strings.Join(parts, "\n\n")
+			candidate.Complete = true
+			break
+		}
+		var login loadedLoginCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &login) == nil &&
+			strings.TrimSpace(login.LoginTime) != "" && strings.TrimSpace(login.LoginDevice) != "" && strings.TrimSpace(login.LoginMethod) != "" {
+			raw, err := json.Marshal(login)
+			if err != nil {
+				return false
+			}
+			candidate.Raw = string(raw)
+			candidate.Text = "账号安全提醒\n\n登录时间：" + strings.TrimSpace(login.LoginTime) + "\n登录设备：" + strings.TrimSpace(login.LoginDevice) + "\n登录方式：" + strings.TrimSpace(login.LoginMethod)
+			candidate.Complete = true
+			break
+		}
+		var attendance loadedAttendanceResult
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &attendance) == nil &&
+			attendance.CardTitle == "打卡结果" && strings.TrimSpace(attendance.Title) != "" && len(attendance.Items) > 0 {
+			var lines []string
+			for _, item := range attendance.Items {
+				if strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Text) == "" {
+					return false
+				}
+				lines = append(lines, strings.TrimSpace(item.Title)+"："+strings.TrimSpace(item.Text))
+			}
+			raw, err := json.Marshal(attendance)
+			if err != nil {
+				return false
+			}
+			parts := []string{attendance.CardTitle, "**" + strings.TrimSpace(attendance.Title) + "**", strings.Join(lines, "\n")}
+			if strings.TrimSpace(attendance.Today) != "" {
+				parts = append(parts, strings.TrimSpace(attendance.Today))
+			}
+			candidate.Raw = string(raw)
+			candidate.Text = strings.Join(parts, "\n\n")
+			candidate.Complete = true
+			break
+		}
+		var reminder loadedAttendanceReminder
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &reminder) == nil &&
+			reminder.Title == "打卡提醒" && strings.TrimSpace(reminder.Subtitle) != "" &&
+			strings.TrimSpace(reminder.Text) != "" {
+			raw, err := json.Marshal(reminder)
+			if err != nil {
+				return false
+			}
+			parts := []string{reminder.Title, "**" + strings.TrimSpace(reminder.Subtitle) + "**", strings.TrimSpace(reminder.Text)}
+			if strings.TrimSpace(reminder.SendTime) != "" {
+				parts = append(parts, strings.TrimSpace(reminder.SendTime))
+			}
+			candidate.Raw = string(raw)
+			candidate.Text = strings.Join(parts, "\n\n")
+			candidate.Complete = true
+			break
+		}
 		var calendar loadedCalendarCard
-		if json.Unmarshal(data[:int(decoder.InputOffset())], &calendar) != nil ||
-			calendar.Calendar == "" || strings.TrimSpace(calendar.Title) == "" || strings.TrimSpace(calendar.Desc) == "" {
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &calendar) == nil &&
+			calendar.Calendar != "" && strings.TrimSpace(calendar.Title) != "" && strings.TrimSpace(calendar.Desc) != "" {
+			raw, err := json.Marshal(calendar)
+			if err != nil {
+				return false
+			}
+			candidate.Raw = string(raw)
+			candidate.Text = strings.TrimSpace(calendar.Title) + "\n\n" + strings.TrimSpace(calendar.Desc)
+			candidate.Complete = true
+			break
+		}
+		var summary loadedSummaryCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &summary) != nil ||
+			strings.TrimSpace(summary.Title) == "" || strings.TrimSpace(summary.Summary) == "" {
 			return false
 		}
-		// Calendar cards carry their text directly. Cache only the fields
-		// needed to rebuild the message, without the client's action data.
-		raw, err := json.Marshal(calendar)
+		raw, err := json.Marshal(summary)
 		if err != nil {
 			return false
 		}
 		candidate.Raw = string(raw)
-		candidate.Text = strings.TrimSpace(calendar.Title) + "\n\n" + strings.TrimSpace(calendar.Desc)
-		candidate.Complete = true
+		candidate.Text = strings.TrimSpace(summary.Title) + "\n\n" + strings.TrimSpace(summary.Summary)
+		candidate.Complete = false
 	}
 	old, ok := out[c.ID.String()]
 	if !ok || candidate.Modified > old.Modified || (candidate.Modified == old.Modified && candidate.Complete && !old.Complete) {

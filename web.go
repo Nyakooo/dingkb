@@ -283,7 +283,7 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 		args = append(args, c.Timestamp, c.Key)
 	}
 	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type=1500 THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type IN (102,1500) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
 	if e != nil {
 		return out, e
 	}
@@ -296,9 +296,12 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 			return out, e
 		}
 		m.Notice = notice != 0
-		if rawForward != "" {
+		if rawForward != "" && m.ContentType == 1500 {
 			record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
 			m.Body, m.ForwardedSummary = record.Title, record.Summary
+		}
+		if rawForward != "" && m.ContentType == 102 {
+			m.LinkTitle, m.LinkURL = shareLinkDetails(rawForward)
 		}
 		if reactions != "" {
 			_ = json.Unmarshal([]byte(reactions), &m.Reactions)

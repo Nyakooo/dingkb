@@ -35,6 +35,28 @@ func TestSQLMessagesIncludesReactions(t *testing.T) {
 	}
 }
 
+func TestSQLMessagesShareLinkFromStoredSource(t *testing.T) {
+	db, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c','文件小助手','单聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m','c','甲',1,'[分享链接](https://example.com/old)',102)`,
+		`INSERT INTO message_source VALUES('m','{"attachments":[{"url":"https://example.com/path?a=1&b=2","extension":{"title":"分享链接"}}]}','')`,
+	} {
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := sqlMessages(db, "c", "", "", 10)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].LinkTitle != "分享链接" ||
+		page.Messages[0].LinkURL != "https://example.com/path?a=1&b=2" {
+		t.Fatalf("unexpected share link: %+v, %v", page, err)
+	}
+}
+
 func TestConversationAvatarID(t *testing.T) {
 	db, e := openStore(t.TempDir())
 	if e != nil {

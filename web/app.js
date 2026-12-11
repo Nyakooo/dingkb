@@ -188,6 +188,78 @@ function calendarCardParts(message) {
   const detail = message.body.slice(separator + 2).trim();
   return title && detail ? {title, detail} : null;
 }
+function attendanceResultNode(message) {
+  if (message.content_type !== 2950 || message.sender !== '考勤打卡') return null;
+  const parts = message.body.split('\n\n');
+  if (parts.length < 3 || parts[0].trim() !== '打卡结果') return null;
+  const title = parts[1].trim().replace(/^\*\*([\s\S]+)\*\*$/, '$1');
+  const rows = parts[2].split('\n').map(line => {
+    const split = line.indexOf('：');
+    return split > 0 ? [line.slice(0, split), line.slice(split + 1)] : null;
+  });
+  if (!title || rows.some(row => !row)) return null;
+  const card = el('div', 'attendance-result');
+  card.append(el('div', 'attendance-caption', '打卡结果'));
+  const heading = el('strong', 'attendance-heading' + (title.includes('迟到') ? ' attendance-late' : ''));
+  if (title.includes('迟到')) {
+    const icon = el('span', 'attendance-late-icon', '!');
+    icon.setAttribute('aria-hidden', 'true');
+    heading.append(icon);
+  }
+  heading.append(document.createTextNode(title));
+  card.append(heading);
+  const details = el('dl', 'attendance-details');
+  for (const [label, value] of rows) details.append(el('dt', '', label), el('dd', '', value));
+  card.append(details);
+  if (parts.length > 3) card.append(el('div', 'attendance-date', parts.slice(3).join('\n\n')));
+  return card;
+}
+function meetingCardNode(message) {
+  if (message.content_type !== 2950 || message.sender !== 'AI听记助手') return null;
+  const parts = message.body.split('\n\n');
+  if (parts.length < 3 || parts[0].trim() !== 'AI听记') return null;
+  const card = el('div', 'meeting-card');
+  card.append(el('div', 'meeting-caption', 'AI听记'));
+  const title = parts[1].trim().replace(/^\*\*([\s\S]+)\*\*$/, '$1');
+  card.append(el('strong', 'meeting-title', title));
+  let index = 2;
+  if (/^\d{4}\/\d{2}\/\d{2}/.test(parts[index] || '')) card.append(el('div', 'meeting-meta', parts[index++]));
+  if ((parts[index] || '').startsWith('所有者：')) card.append(el('div', 'meeting-meta', parts[index++]));
+  const summary = parts.slice(index).join('\n\n');
+  const paragraphs = summary.split(/\{origin:\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)*\s*\}/);
+  const content = el('div', 'meeting-summary collapsed');
+  for (const paragraph of paragraphs) {
+    if (paragraph.trim()) content.append(el('p', '', paragraph.trim()));
+  }
+  const toggle = el('button', 'meeting-summary-toggle', '展开');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') === 'true';
+    content.classList.toggle('collapsed', expanded);
+    toggle.setAttribute('aria-expanded', String(!expanded));
+    toggle.textContent = expanded ? '展开' : '收起';
+  });
+  card.append(content, toggle);
+  return card;
+}
+function shareLinkNode(message) {
+  if (message.content_type !== 102 || !message.link_url) return null;
+  let url;
+  try { url = new URL(message.link_url); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol)) return null;
+  const card = el('a', 'share-link-card');
+  card.href = url.href;
+  card.target = '_blank';
+  card.rel = 'noopener noreferrer';
+  card.title = message.link_url;
+  card.append(
+    el('span', 'share-link-domain', url.hostname),
+    el('strong', 'share-link-title', message.link_title || '分享链接'),
+    el('span', 'share-link-url', message.link_url)
+  );
+  return card;
+}
 function forwardedCard(message) {
   const card = el('button', 'forwarded-card');
   card.type = 'button';
@@ -302,7 +374,7 @@ async function openForwardedRecord(message) {
   }
 }
 function noticeNode(m){const hint=/仅你可见/.test(m.body);const row=el('div','notice'+(hint?' notice-hint':'')),body=el('div','notice-body');row.dataset.key=m.key;renderMarkdown(body,m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){node.append(assetNode(a))}else{node.textContent=name}});row.append(body);return row}
-function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}if(m.content_type===1500){bubble.classList.add('forwarded-bubble');bubble.append(forwardedCard(m))}else renderMarkdown(body,calendar?calendar.detail:m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
+function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}const meeting=meetingCardNode(m);const shareLink=shareLinkNode(m);if(shareLink){row.classList.add('share-link-message');bubble.classList.add('share-link-bubble')}const attendance=attendanceResultNode(m);if(attendance||(m.content_type===2950&&m.sender==='考勤打卡'&&m.body.startsWith('打卡提醒\n\n')))row.classList.add('attendance-message');if(meeting){bubble.append(meeting)}else if(shareLink){bubble.append(shareLink)}else if(attendance){bubble.append(attendance)}else if(m.content_type===1500){bubble.classList.add('forwarded-bubble');bubble.append(forwardedCard(m))}else renderMarkdown(body,calendar?calendar.detail:m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
 function pad2(n){return String(n).padStart(2,'0')}
 function hmTime(ts){const d=new Date(ts);return pad2(d.getHours())+':'+pad2(d.getMinutes())}
 function fullTime(ts){const d=new Date(ts);return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`}

@@ -37,6 +37,8 @@ type storedMessage struct {
 	Timestamp        int64            `json:"timestamp"`
 	Body             string           `json:"body"`
 	ForwardedSummary string           `json:"forwarded_summary,omitempty"`
+	LinkURL          string           `json:"link_url,omitempty"`
+	LinkTitle        string           `json:"link_title,omitempty"`
 	ContentType      int              `json:"content_type,omitempty"`
 	Notice           bool             `json:"notice,omitempty"`
 	ReplyTo          string           `json:"reply_to,omitempty"`

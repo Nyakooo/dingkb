@@ -48,6 +48,84 @@ func TestCalendarCommentCard(t *testing.T) {
 	}
 }
 
+func TestAttendanceReminderCard(t *testing.T) {
+	payload := []byte(`noise {"title":"打卡提醒","subTitle":"17:30 下班打卡提醒","text":"已经下班21分钟了，不要忘记下班打卡哦","sendTime":"2026-12-11 17:51","CARD_INSTANCE_ID":73,"CARD_MODIFIED_AT":10} tail`)
+	found := map[string]cardResult{}
+	findCardObjects(payload, map[string]bool{"73": true}, found)
+	card := found["73"]
+	if !card.Complete || !strings.Contains(card.Text, "**17:30 下班打卡提醒**") || !strings.Contains(card.Text, "已经下班21分钟了") {
+		t.Fatalf("unexpected reminder: %+v", card)
+	}
+	reloaded := map[string]cardResult{}
+	findCardObjects([]byte(card.Raw), map[string]bool{"73": true}, reloaded)
+	if reloaded["73"] != card {
+		t.Fatal("reminder did not survive cache reload")
+	}
+}
+
+func TestAttendanceResultCard(t *testing.T) {
+	payload := []byte(`noise {"cardTitle":"打卡结果","title":"09:14 上班打卡·迟到","contentList":[{"title":"本月累积","text":"迟到8次共383分钟"},{"title":"班次时间","text":"12月11日 08:30上班"},{"title":"打卡方式","text":"地点打卡"},{"title":"打卡地点","text":"光大安石"}],"today":"2026年12月11日","CARD_INSTANCE_ID":73,"CARD_MODIFIED_AT":10} tail`)
+	found := map[string]cardResult{}
+	findCardObjects(payload, map[string]bool{"73": true}, found)
+	card := found["73"]
+	for _, value := range []string{"**09:14 上班打卡·迟到**", "本月累积：迟到8次共383分钟", "班次时间：12月11日 08:30上班", "打卡方式：地点打卡", "打卡地点：光大安石", "2026年12月11日"} {
+		if !card.Complete || !strings.Contains(card.Text, value) {
+			t.Fatalf("missing %q in %+v", value, card)
+		}
+	}
+	reloaded := map[string]cardResult{}
+	findCardObjects([]byte(card.Raw), map[string]bool{"73": true}, reloaded)
+	if reloaded["73"] != card {
+		t.Fatal("result did not survive cache reload")
+	}
+}
+
+func TestContentCards(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		parts    []string
+		complete bool
+	}{
+		{`{"config":{"title":"安全提醒","titleDescription":"2026-12-06"},"content":"安全提醒：新设备登录。\n- 登录方式：扫码登录","CARD_INSTANCE_ID":1,"CARD_MODIFIED_AT":2}`, []string{"安全提醒", "2026-12-06", "登录方式：扫码登录"}, true},
+		{`{"loginDevice":"ubuntu","loginMethod":"扫码登录","loginTime":"2026-12-06 10:12","CARD_INSTANCE_ID":1,"CARD_MODIFIED_AT":2}`, []string{"登录设备：ubuntu", "登录方式：扫码登录"}, true},
+		{`{"title":"通知","summary":"摘要内容","CARD_INSTANCE_ID":1,"CARD_MODIFIED_AT":2}`, []string{"通知", "摘要内容"}, false},
+	} {
+		found := map[string]cardResult{}
+		findCardObjects([]byte(tc.raw), map[string]bool{"1": true}, found)
+		card := found["1"]
+		if card.Complete != tc.complete {
+			t.Fatalf("unexpected completeness: %+v", card)
+		}
+		for _, part := range tc.parts {
+			if !strings.Contains(card.Text, part) {
+				t.Fatalf("missing %q: %+v", part, card)
+			}
+		}
+		reloaded := map[string]cardResult{}
+		findCardObjects([]byte(card.Raw), map[string]bool{"1": true}, reloaded)
+		if reloaded["1"] != card {
+			t.Fatalf("cache mismatch: %+v %+v", card, reloaded["1"])
+		}
+	}
+}
+
+func TestMeetingCard(t *testing.T) {
+	raw := `{"CARD_INSTANCE_ID":12,"CARD_MODIFIED_AT":3,"title":"项目会议","startTime":1796891637000,"durationMicros":"00:08:48","nonOperatorNick":"李四","smartSummaryContent":"会议讨论了发布流程"}`
+	found := map[string]cardResult{}
+	findCardObjects([]byte(raw), map[string]bool{"12": true}, found)
+	card := found["12"]
+	for _, value := range []string{"项目会议", "时长 00:08:48", "所有者：李四", "会议讨论了发布流程"} {
+		if !card.Complete || !strings.Contains(card.Text, value) {
+			t.Fatalf("missing %q in %+v", value, card)
+		}
+	}
+	reloaded := map[string]cardResult{}
+	findCardObjects([]byte(card.Raw), map[string]bool{"12": true}, reloaded)
+	if reloaded["12"] != card {
+		t.Fatal("meeting card cache mismatch")
+	}
+}
+
 func TestLoadedCardsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

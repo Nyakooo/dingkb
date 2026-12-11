@@ -103,6 +103,50 @@ func (s *chatStore) conversations(limit, offset int, keyword string) ([]chatConv
 	}
 	return out, total, rows.Err()
 }
+func shareLinkDetails(raw string) (string, string) {
+	var data struct {
+		Attachments []struct {
+			URL       string          `json:"url"`
+			Title     string          `json:"title"`
+			Extension json.RawMessage `json:"extension"`
+		} `json:"attachments"`
+	}
+	if json.Unmarshal([]byte(raw), &data) != nil || len(data.Attachments) == 0 {
+		return "", ""
+	}
+	attachment := data.Attachments[0]
+	extension := attachment.Extension
+	var encoded string
+	if json.Unmarshal(extension, &encoded) == nil {
+		extension = []byte(encoded)
+	}
+	var fields struct {
+		Title     string `json:"title"`
+		Text      string `json:"text"`
+		Desc      string `json:"desc"`
+		SourceURL string `json:"source_url"`
+	}
+	_ = json.Unmarshal(extension, &fields)
+	title := strings.TrimSpace(fields.Title)
+	if title == "" {
+		title = strings.TrimSpace(fields.Text)
+	}
+	if title == "" {
+		title = strings.TrimSpace(fields.Desc)
+	}
+	if title == "" {
+		title = strings.TrimSpace(attachment.Title)
+	}
+	for _, link := range []string{attachment.URL, fields.SourceURL} {
+		link = strings.TrimSpace(link)
+		parsed, err := url.Parse(link)
+		if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
+			return plainTemplateText(title), link
+		}
+	}
+	return "", ""
+}
+
 func messageText(kind int, raw string, rowExtensions ...string) string {
 	var data map[string]any
 	if json.Unmarshal([]byte(raw), &data) != nil {
