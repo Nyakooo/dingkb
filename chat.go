@@ -52,7 +52,8 @@ func openChatDB(path string) (*chatStore, error) {
 	if e != nil {
 		return nil, e
 	}
-	db.SetMaxOpenConns(1)
+	// 流式读取消息期间，另一条只读连接用于查询图片。
+	db.SetMaxOpenConns(2)
 	var ok string
 	if e = db.QueryRow("PRAGMA quick_check").Scan(&ok); e != nil || ok != "ok" {
 		db.Close()
@@ -153,6 +154,9 @@ func messageText(kind int, raw string, rowExtensions ...string) string {
 		return raw
 	}
 	get := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+	if kind == 1 {
+		return get(data, "text")
+	}
 	ext := map[string]any{}
 	if a, ok := data["attachments"].([]any); ok && len(a) > 0 {
 		if x, ok := a[0].(map[string]any); ok {
@@ -169,8 +173,6 @@ func messageText(kind int, raw string, rowExtensions ...string) string {
 		json.Unmarshal([]byte(rowExtensions[0]), &meta)
 	}
 	switch kind {
-	case 1:
-		return get(data, "text")
 	case 102:
 		title := get(ext, "title")
 		if title == "" {

@@ -75,6 +75,11 @@ assert.ok(fallbackDocs[0].markdown.includes('<TOKEN>'));
 assert.ok(fallbackDocs[0].markdown.includes('get_person_recent_messages'));
 assert.ok(fallbackDocs[1].markdown.includes('/api/v1/messages'));
 
+for (const doc of fallbackDocs) {
+  assert.ok(doc.markdown.includes('next_cursor'));
+  assert.ok(doc.markdown.includes('`cursor`'));
+}
+
 // Both generated Markdown documents render cleanly via renderMarkdown
 class Node {
   constructor(tag, text = '') { this.tag = tag; this.textContent = text; this.children = []; this.style = {}; this.attrs = {}; }

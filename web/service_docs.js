@@ -29,6 +29,7 @@
           until: { type: 'string', description: '截止时间，格式同 since' },
           include_notice: { type: 'boolean', default: false, description: '是否包含系统通知，默认 false' },
           limit: { type: 'integer', default: 50, description: '返回条数上限，默认 50，最大 200' },
+          cursor: { type: 'string', description: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
           order: { type: 'string', enum: ['desc', 'asc'], default: 'desc', description: '排序：desc（最新在前，默认）或 asc（时间正序）' },
         },
       },
@@ -52,12 +53,13 @@
         type: 'object',
         properties: {
           name: { type: 'string', description: '联系人姓名或昵称（模糊匹配；与 sender_id 至少填一个）' },
-          sender_id: { type: 'string', description: '精确发送人 UID（可选，与 name 至少填一个）' },
+          sender_id: { type: 'string', description: '精确联系人 UID，优先于 name，单聊包含双方发言' },
           scope: { type: 'string', enum: ['all', 'direct', 'group'], default: 'all', description: '范围：all（默认，单聊+群聊发言）/ direct（仅单聊）/ group（仅群聊发言）' },
           since: { type: 'string', description: '起始时间（可选，如 24h、7d、30d、YYYY-MM-DD；留空按最新返回不限时间）' },
           until: { type: 'string', description: '截止时间（可选）' },
           q: { type: 'string', description: '可选关键词过滤' },
           limit: { type: 'integer', default: 50, description: '返回条数上限，默认 50，最大 200' },
+          cursor: { type: 'string', description: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
           order: { type: 'string', enum: ['asc', 'desc'], default: 'asc', description: '排序：asc（默认，时间正序方便阅读）或 desc（最新在前）' },
         },
       },
@@ -75,6 +77,7 @@
           until: { type: 'string', description: '截止时间（可选）' },
           q: { type: 'string', description: '可选关键词过滤' },
           limit: { type: 'integer', default: 50, description: '返回条数上限，默认 50，最大 200' },
+          cursor: { type: 'string', description: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
           order: { type: 'string', enum: ['asc', 'desc'], default: 'asc', description: '排序：asc（默认，时间正序方便阅读）或 desc（最新在前）' },
         },
       },
@@ -105,32 +108,35 @@
         { name: 'until', type: 'string', desc: '截止时间，格式同 since' },
         { name: 'include_notice', type: 'bool', default: 'false', desc: '是否包含系统通知（1/true）' },
         { name: 'limit', type: 'int', default: '50', desc: '返回条数上限（1–200）' },
+        { name: 'cursor', type: 'string', desc: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
         { name: 'order', type: 'string', default: 'desc', enum: ['desc', 'asc'], desc: 'desc 最新在前，asc 时间正序' },
       ],
     },
     {
       method: 'GET', path: '/api/v1/person/recent', desc: '获取某人近期聊天信息',
       params: [
-        { name: 'name', type: 'string', required: true, desc: '联系人姓名/昵称（与 sender_id 至少填一个）' },
-        { name: 'sender_id', type: 'string', desc: '精确发送人 UID（可选）' },
+        { name: 'name', type: 'string', desc: '联系人姓名/昵称（与 sender_id 至少填一个）' },
+        { name: 'sender_id', type: 'string', desc: '精确联系人 UID，优先于 name，单聊包含双方发言' },
         { name: 'scope', type: 'string', default: 'all', enum: ['all', 'direct', 'group'], desc: 'all 单聊+群发言，direct 仅单聊，group 仅群发言' },
         { name: 'since', type: 'string', desc: '起始时间（留空不限时间，按最新返回）' },
         { name: 'until', type: 'string', desc: '截止时间（可选）' },
         { name: 'q', type: 'string', desc: '正文关键词（可选）' },
         { name: 'limit', type: 'int', default: '50', desc: '返回条数上限（1–200）' },
+        { name: 'cursor', type: 'string', desc: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
         { name: 'order', type: 'string', default: 'desc', enum: ['desc', 'asc'], desc: '排序方向' },
       ],
     },
     {
       method: 'GET', path: '/api/v1/group/recent', desc: '获取群组近期聊天信息',
       params: [
-        { name: 'name', type: 'string', required: true, desc: '群名称模糊匹配（与 conversation_id 至少填一个）' },
+        { name: 'name', type: 'string', desc: '群名称模糊匹配（与 conversation_id 至少填一个）' },
         { name: 'conversation_id', type: 'string', desc: '精确群会话 ID（可选）' },
         { name: 'sender', type: 'string', desc: '按群内某位发送人过滤（可选）' },
         { name: 'since', type: 'string', desc: '起始时间（留空不限时间，按最新返回）' },
         { name: 'until', type: 'string', desc: '截止时间（可选）' },
         { name: 'q', type: 'string', desc: '正文关键词（可选）' },
         { name: 'limit', type: 'int', default: '50', desc: '返回条数上限（1–200）' },
+        { name: 'cursor', type: 'string', desc: '传入上页的 next_cursor，保持筛选条件不变，继续查询更早的消息。order 只影响页内排序。' },
         { name: 'order', type: 'string', default: 'desc', enum: ['desc', 'asc'], desc: '排序方向' },
       ],
     },
@@ -242,7 +248,8 @@
     lines.push('2. 配置生效后，调用 `list_conversations`（参数 `{"limit": 5}`）验证连通性。');
     lines.push('3. 若返回连接失败（Connection Refused），提示我先运行 `dingkb start` 或在 DingKB 网页「后台管理」中启动后台服务。');
     lines.push('4. 后续查询聊天记录时，优先使用 `get_person_recent_messages`（按人）、`get_group_recent_messages`（按群）或 `query_messages`（多条件/关键词检索）。');
-    lines.push('5. 遇到 `content_type: 1500` 的合并转发，将该条消息的 `conversation_id` 和 `key` 传给 `get_forwarded_record`，获取原始消息列表。关键词查询匹配外层消息正文，可在展开后检索内层文本。');
+    lines.push('5. 当 `has_more` 为 true 时，保持原筛选条件，把响应中的 `next_cursor` 作为下一次请求的 `cursor`，继续向前查询更早消息。');
+    lines.push('6. 遇到 `content_type: 1500` 的合并转发，将该条消息的 `conversation_id` 和 `key` 传给 `get_forwarded_record`，获取原始消息列表。关键词查询匹配外层消息正文，可在展开后检索内层文本。');
 
     return lines.join('\n');
   }
@@ -294,7 +301,7 @@
     lines.push('## 3. 时间参数与响应结构');
     lines.push('');
     lines.push('- **时间参数 (`since` / `until`)**: 支持相对时间（`30m`、`24h`、`7d`、`2w`）、日期（`YYYY-MM-DD`）、`RFC3339` 或秒/毫秒时间戳；留空表示不限时间。');
-    lines.push('- **消息列表响应**: 返回 JSON 对象 `{"messages": [...], "count": 20, "has_more": true}`，每条消息包含 `key`、`conversation_id`、`conversation_name`、`conversation_kind`、`sender`、`timestamp`、`time`、`body`、`assets` 等字段。');
+    lines.push('- **消息列表响应**: 返回 JSON 对象 `{"messages": [...], "count": 20, "has_more": true, "next_cursor": "..."}`，每条消息包含 `key`、`conversation_id`、`conversation_name`、`conversation_kind`、`sender`、`timestamp`、`time`、`body`、`assets` 等字段。');
     lines.push('');
     lines.push('## 4. 快速调用示例（cURL）');
     lines.push('');

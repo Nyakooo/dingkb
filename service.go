@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +51,8 @@ type serviceMessage struct {
 }
 
 type messageQuery struct {
+	Cursor         string `json:"cursor,omitempty"`
+	person         bool
 	ConversationID string `json:"conversation_id,omitempty"`
 	Conversation   string `json:"conversation,omitempty"`
 	Kind           string `json:"kind,omitempty"`
@@ -62,10 +66,16 @@ type messageQuery struct {
 	Order          string `json:"order,omitempty"`
 }
 
+type serviceCursor struct {
+	pageCursor
+	AsOf int64 `json:"a"`
+}
+
 type messageQueryResult struct {
-	Messages []serviceMessage `json:"messages"`
-	Count    int              `json:"count"`
-	HasMore  bool             `json:"has_more"`
+	NextCursor string           `json:"next_cursor,omitempty"`
+	Messages   []serviceMessage `json:"messages"`
+	Count      int              `json:"count"`
+	HasMore    bool             `json:"has_more"`
 }
 
 const serviceMessageSelect = `SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0),m.content_type,CASE WHEN m.content_type=1500 THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END `
@@ -270,6 +280,18 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 	if limit < 1 || limit > 200 {
 		limit = 50
 	}
+	var where []string
+	var args []any
+	if f.Cursor != "" {
+		b, err := base64.RawURLEncoding.DecodeString(f.Cursor)
+		var c serviceCursor
+		if err != nil || json.Unmarshal(b, &c) != nil || c.Key == "" || c.Timestamp <= 0 || c.AsOf <= 0 {
+			return out, fmt.Errorf("无效游标")
+		}
+		now = time.UnixMilli(c.AsOf)
+		where = append(where, "(m.timestamp,m.key)<(?,?)")
+		args = append(args, c.Timestamp, c.Key)
+	}
 	sinceMs, err := parseTimeParam(f.Since, now)
 	if err != nil {
 		return out, err
@@ -281,8 +303,6 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 	kind := normalizeKind(f.Kind)
 	q := strings.TrimSpace(f.Query)
 
-	var where []string
-	var args []any
 	if id := strings.TrimSpace(f.ConversationID); id != "" {
 		where = append(where, "m.conversation_id=?")
 		args = append(args, id)
@@ -295,13 +315,26 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 		where = append(where, "c.kind=?")
 		args = append(args, kind)
 	}
-	if senderID := strings.TrimSpace(f.SenderID); senderID != "" {
-		where = append(where, "m.sender_id=?")
-		args = append(args, senderID)
-	}
-	if sender := strings.TrimSpace(f.Sender); sender != "" {
-		where = append(where, `m.sender LIKE ? ESCAPE '\'`)
-		args = append(args, likePattern(sender))
+	senderID := strings.TrimSpace(f.SenderID)
+	sender := strings.TrimSpace(f.Sender)
+	if f.person {
+		if senderID != "" {
+			where = append(where, `(m.sender_id=? OR (c.kind='单聊' AND instr(':'||c.id||':',':'||?||':')>0))`)
+			args = append(args, senderID, senderID)
+		} else {
+			where = append(where, `(m.sender LIKE ? ESCAPE '\' OR (c.kind='单聊' AND c.name LIKE ? ESCAPE '\'))`)
+			pat := likePattern(sender)
+			args = append(args, pat, pat)
+		}
+	} else {
+		if senderID != "" {
+			where = append(where, "m.sender_id=?")
+			args = append(args, senderID)
+		}
+		if sender != "" {
+			where = append(where, `m.sender LIKE ? ESCAPE '\'`)
+			args = append(args, likePattern(sender))
+		}
 	}
 	if sinceMs > 0 {
 		where = append(where, "m.timestamp>=?")
@@ -364,6 +397,9 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 	if len(out.Messages) > limit {
 		out.HasMore = true
 		out.Messages = out.Messages[:limit]
+		last := out.Messages[limit-1]
+		b, _ := json.Marshal(serviceCursor{pageCursor{Timestamp: last.Timestamp, Key: last.Key}, now.UnixMilli()})
+		out.NextCursor = base64.RawURLEncoding.EncodeToString(b)
 	}
 	if err := attachServiceAssets(db, out.Messages); err != nil {
 		return out, err
@@ -377,140 +413,74 @@ func serviceQueryMessagesAt(db *sql.DB, f messageQuery, now time.Time) (messageQ
 	return out, nil
 }
 
-// servicePersonRecent 获取某个人的近期聊天信息（scope: all|direct|group）。
-func servicePersonRecent(db *sql.DB, name, senderID, scope, since, until, q, order string, limit int) (messageQueryResult, error) {
-	return servicePersonRecentAt(db, name, senderID, scope, since, until, q, order, limit, time.Now())
+type recentQuery struct {
+	Name           string `json:"name"`
+	SenderID       string `json:"sender_id"`
+	Scope          string `json:"scope"`
+	ConversationID string `json:"conversation_id"`
+	Sender         string `json:"sender"`
+	Since          string `json:"since"`
+	Until          string `json:"until"`
+	Query          string `json:"q"`
+	Order          string `json:"order"`
+	Limit          int    `json:"limit"`
+	Cursor         string `json:"cursor"`
 }
 
-func servicePersonRecentAt(db *sql.DB, name, senderID, scope, since, until, q, order string, limit int, now time.Time) (messageQueryResult, error) {
-	name = strings.TrimSpace(name)
-	senderID = strings.TrimSpace(senderID)
-	if name == "" && senderID == "" {
-		return messageQueryResult{Messages: []serviceMessage{}}, fmt.Errorf("请提供人名 name 或 sender_id")
+func recentParams(q url.Values) recentQuery {
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	return recentQuery{
+		Name: q.Get("name"), SenderID: q.Get("sender_id"), Scope: q.Get("scope"),
+		ConversationID: q.Get("conversation_id"), Sender: q.Get("sender"),
+		Since: q.Get("since"), Until: q.Get("until"), Query: q.Get("q"), Order: q.Get("order"), Limit: limit, Cursor: q.Get("cursor"),
 	}
-	if strings.EqualFold(strings.TrimSpace(since), "all") {
-		since = ""
+}
+
+func (q recentQuery) filter() messageQuery {
+	if strings.EqualFold(strings.TrimSpace(q.Since), "all") {
+		q.Since = ""
 	}
-	scope = strings.ToLower(strings.TrimSpace(scope))
-	switch scope {
+	return messageQuery{Query: q.Query, Since: q.Since, Until: q.Until, Limit: q.Limit, Order: q.Order, Cursor: q.Cursor}
+}
+
+func servicePersonRecent(db *sql.DB, q recentQuery) (messageQueryResult, error) {
+	f := q.filter()
+	f.SenderID = strings.TrimSpace(q.SenderID)
+	if strings.Contains(f.SenderID, ":") {
+		return messageQueryResult{}, fmt.Errorf("无效的 sender_id")
+	}
+	if f.SenderID == "" {
+		f.Sender = strings.TrimSpace(q.Name)
+		if f.Sender == "" {
+			return messageQueryResult{}, fmt.Errorf("请提供人名 name 或 sender_id")
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Scope)) {
 	case "direct", "single", "单聊":
-		return serviceQueryMessagesAt(db, messageQuery{
-			Conversation: name,
-			Kind:         "单聊",
-			SenderID:     senderID,
-			Query:        q,
-			Since:        since,
-			Until:        until,
-			Limit:        limit,
-			Order:        order,
-		}, now)
-	case "group", "群聊":
-		return serviceQueryMessagesAt(db, messageQuery{
-			Kind:     "群聊",
-			Sender:   name,
-			SenderID: senderID,
-			Query:    q,
-			Since:    since,
-			Until:    until,
-			Limit:    limit,
-			Order:    order,
-		}, now)
-	default:
-		// all：匹配与该人的单聊会话，或该人在任意会话中发送的消息。
-		out := messageQueryResult{Messages: []serviceMessage{}}
-		if limit < 1 || limit > 200 {
-			limit = 50
-		}
-		sinceMs, err := parseTimeParam(since, now)
-		if err != nil {
-			return out, err
-		}
-		untilMs, err := parseTimeParam(until, now)
-		if err != nil {
-			return out, err
-		}
-		var where []string
-		var args []any
-		if senderID != "" && name != "" {
-			pat := likePattern(name)
-			where = append(where, `(m.sender_id=? OR m.sender LIKE ? ESCAPE '\' OR (c.kind='单聊' AND c.name LIKE ? ESCAPE '\'))`)
-			args = append(args, senderID, pat, pat)
-		} else if senderID != "" {
-			where = append(where, `(m.sender_id=? OR (c.kind='单聊' AND c.id LIKE ? ESCAPE '\'))`)
-			args = append(args, senderID, likePattern(senderID))
+		f.Kind = "单聊"
+		if f.SenderID == "" {
+			f.Conversation, f.Sender = f.Sender, ""
 		} else {
-			pat := likePattern(name)
-			where = append(where, `(m.sender LIKE ? ESCAPE '\' OR (c.kind='单聊' AND c.name LIKE ? ESCAPE '\'))`)
-			args = append(args, pat, pat)
+			f.person = true
 		}
-		if sinceMs > 0 {
-			where = append(where, "m.timestamp>=?")
-			args = append(args, sinceMs)
-		}
-		if untilMs > 0 {
-			where = append(where, "m.timestamp<=?")
-			args = append(args, untilMs)
-		}
-		where = append(where, "coalesce(m.notice,0)=0")
-		q = strings.TrimSpace(q)
-		if q != "" {
-			where = append(where, `m.body LIKE ? ESCAPE '\'`)
-			args = append(args, likePattern(q))
-		}
-		args = append(args, limit+1)
-		rows, err := db.Query(serviceMessageSelect+`FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE `+strings.Join(where, " AND ")+` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`, args...)
-		if err != nil {
-			return out, err
-		}
-		for rows.Next() {
-			m, err := scanServiceMessage(rows)
-			if err != nil {
-				rows.Close()
-				return out, err
-			}
-			out.Messages = append(out.Messages, m)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return out, err
-		}
-		if len(out.Messages) > limit {
-			out.HasMore = true
-			out.Messages = out.Messages[:limit]
-		}
-		if err := attachServiceAssets(db, out.Messages); err != nil {
-			return out, err
-		}
-		if strings.EqualFold(strings.TrimSpace(order), "asc") {
-			for i, j := 0, len(out.Messages)-1; i < j; i, j = i+1, j-1 {
-				out.Messages[i], out.Messages[j] = out.Messages[j], out.Messages[i]
-			}
-		}
-		out.Count = len(out.Messages)
-		return out, nil
+	case "group", "群聊":
+		f.Kind = "群聊"
+	default:
+		f.person = true
 	}
+	return serviceQueryMessages(db, f)
 }
 
-// serviceGroupRecent 获取某个群组的近期聊天信息。
-func serviceGroupRecent(db *sql.DB, name, conversationID, sender, since, until, q, order string, limit int) (messageQueryResult, error) {
-	if strings.TrimSpace(name) == "" && strings.TrimSpace(conversationID) == "" {
-		return messageQueryResult{Messages: []serviceMessage{}}, fmt.Errorf("请提供群名称 name 或 conversation_id")
+func serviceGroupRecent(db *sql.DB, q recentQuery) (messageQueryResult, error) {
+	if strings.TrimSpace(q.Name) == "" && strings.TrimSpace(q.ConversationID) == "" {
+		return messageQueryResult{}, fmt.Errorf("请提供群名称 name 或 conversation_id")
 	}
-	if strings.EqualFold(strings.TrimSpace(since), "all") {
-		since = ""
-	}
-	return serviceQueryMessages(db, messageQuery{
-		ConversationID: conversationID,
-		Conversation:   name,
-		Kind:           "群聊",
-		Sender:         sender,
-		Query:          q,
-		Since:          since,
-		Until:          until,
-		Limit:          limit,
-		Order:          order,
-	})
+	f := q.filter()
+	f.ConversationID = q.ConversationID
+	f.Conversation = q.Name
+	f.Kind = "群聊"
+	f.Sender = q.Sender
+	return serviceQueryMessages(db, f)
 }
 
 func serviceAuthorized(r *http.Request, token string) bool {
@@ -547,6 +517,8 @@ type serviceEndpointSpec struct {
 	Params []serviceParamSpec `json:"params,omitempty"`
 }
 
+const serviceCursorDesc = "传入上页的 next_cursor 查询更早的消息，保持筛选条件不变。order 只影响页内排序。"
+
 func serviceEndpointSpecs() []serviceEndpointSpec {
 	return []serviceEndpointSpec{
 		{Method: "GET", Path: "/api/v1/health", Desc: "服务健康与本地库统计"},
@@ -572,32 +544,35 @@ func serviceEndpointSpecs() []serviceEndpointSpec {
 				{Name: "until", Type: "string", Desc: "截止时间，格式同 since"},
 				{Name: "include_notice", Type: "bool", Default: "false", Desc: "是否包含系统通知（1/true）"},
 				{Name: "limit", Type: "int", Default: "50", Desc: "返回条数上限（1–200）"},
+				{Name: "cursor", Type: "string", Desc: serviceCursorDesc},
 				{Name: "order", Type: "string", Default: "desc", Enum: []string{"desc", "asc"}, Desc: "desc 最新在前，asc 时间正序"},
 			},
 		},
 		{
 			Method: "GET", Path: "/api/v1/person/recent", Desc: "获取某人近期聊天信息",
 			Params: []serviceParamSpec{
-				{Name: "name", Type: "string", Required: true, Example: "张三", Desc: "联系人姓名/昵称（与 sender_id 至少填一个）"},
-				{Name: "sender_id", Type: "string", Desc: "精确发送人 UID（可选）"},
+				{Name: "name", Type: "string", Example: "张三", Desc: "联系人姓名/昵称（与 sender_id 至少填一个）"},
+				{Name: "sender_id", Type: "string", Desc: "精确联系人 UID，优先于 name，单聊包含双方消息"},
 				{Name: "scope", Type: "string", Default: "all", Enum: []string{"all", "direct", "group"}, Desc: "all 单聊+群发言，direct 仅单聊，group 仅群发言"},
 				{Name: "since", Type: "string", Example: "30d", Desc: "起始时间（留空不限时间，按最新返回）"},
 				{Name: "until", Type: "string", Desc: "截止时间（可选）"},
 				{Name: "q", Type: "string", Example: "进度", Desc: "正文关键词（可选）"},
 				{Name: "limit", Type: "int", Default: "50", Desc: "返回条数上限（1–200）"},
+				{Name: "cursor", Type: "string", Desc: serviceCursorDesc},
 				{Name: "order", Type: "string", Default: "desc", Enum: []string{"desc", "asc"}, Desc: "排序方向"},
 			},
 		},
 		{
 			Method: "GET", Path: "/api/v1/group/recent", Desc: "获取群组近期聊天信息",
 			Params: []serviceParamSpec{
-				{Name: "name", Type: "string", Required: true, Example: "项目群", Desc: "群名称模糊匹配（与 conversation_id 至少填一个）"},
+				{Name: "name", Type: "string", Example: "项目群", Desc: "群名称模糊匹配（与 conversation_id 至少填一个）"},
 				{Name: "conversation_id", Type: "string", Desc: "精确群会话 ID（可选）"},
 				{Name: "sender", Type: "string", Example: "张三", Desc: "按群内某位发送人过滤（可选）"},
 				{Name: "since", Type: "string", Example: "7d", Desc: "起始时间（留空不限时间，按最新返回）"},
 				{Name: "until", Type: "string", Desc: "截止时间（可选）"},
 				{Name: "q", Type: "string", Example: "发版", Desc: "正文关键词（可选）"},
 				{Name: "limit", Type: "int", Default: "50", Desc: "返回条数上限（1–200）"},
+				{Name: "cursor", Type: "string", Desc: serviceCursorDesc},
 				{Name: "order", Type: "string", Default: "desc", Enum: []string{"desc", "asc"}, Desc: "排序方向"},
 			},
 		},
@@ -679,6 +654,7 @@ func registerWorkerServiceRoutes(mux *http.ServeMux, db *sql.DB, token string) {
 			IncludeNotice:  q.Get("include_notice") == "1" || q.Get("include_notice") == "true",
 			Limit:          limit,
 			Order:          q.Get("order"),
+			Cursor:         q.Get("cursor"),
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -688,9 +664,7 @@ func registerWorkerServiceRoutes(mux *http.ServeMux, db *sql.DB, token string) {
 	}))
 
 	mux.HandleFunc("/api/v1/person/recent", guard(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		res, err := servicePersonRecent(db, q.Get("name"), q.Get("sender_id"), q.Get("scope"), q.Get("since"), q.Get("until"), q.Get("q"), q.Get("order"), limit)
+		res, err := servicePersonRecent(db, recentParams(r.URL.Query()))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -699,9 +673,7 @@ func registerWorkerServiceRoutes(mux *http.ServeMux, db *sql.DB, token string) {
 	}))
 
 	mux.HandleFunc("/api/v1/group/recent", guard(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		res, err := serviceGroupRecent(db, q.Get("name"), q.Get("conversation_id"), q.Get("sender"), q.Get("since"), q.Get("until"), q.Get("q"), q.Get("order"), limit)
+		res, err := serviceGroupRecent(db, recentParams(r.URL.Query()))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

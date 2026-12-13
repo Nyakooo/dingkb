@@ -81,10 +81,14 @@ go build -o dingkb.exe .
 | `GET /api/v1/schema` | 自描述接口：获取全部 RESTful 参数规范与 MCP Tools Schema |
 | `GET /api/v1/health` | 服务健康状态与会话/消息统计 |
 | `GET /api/v1/conversations` | 查询会话列表（`kind`, `q`, `limit`） |
-| `GET /api/v1/messages` | 多条件过滤查询消息（`conversation`, `kind`, `sender`, `q`, `since`, `until`, `limit`, `order`） |
-| `GET /api/v1/person/recent` | 获取某人近期聊天记录（`name`, `scope`, `since`, `q`, `limit`, `order`） |
-| `GET /api/v1/group/recent` | 获取群组近期聊天记录（`name`, `sender`, `since`, `q`, `limit`, `order`） |
-| `POST /mcp` / `dingkb mcp` | MCP 服务（Streamable HTTP 与 Stdio 双模式，内置 4 个查询工具） |
+| `GET /api/v1/messages` | 多条件过滤查询消息（`conversation`, `kind`, `sender`, `q`, `since`, `until`, `limit`, `order`, `cursor`） |
+| `GET /api/v1/person/recent` | 获取某人近期聊天记录（`name`, `sender_id`, `scope`, `since`, `q`, `limit`, `order`, `cursor`） |
+| `GET /api/v1/group/recent` | 获取群组近期聊天记录（`name`, `sender`, `since`, `q`, `limit`, `order`, `cursor`） |
+| `POST /mcp` / `dingkb mcp` | MCP 服务（Streamable HTTP 与 Stdio 双模式，内置 5 个查询工具） |
+
+三个消息接口及对应 MCP 工具每页最多返回 200 条。若 `has_more` 为 true，保持筛选条件不变，把返回的 `next_cursor` 作为下一次请求的 `cursor`，即可继续读取更早的消息。`order=asc` 仅按时间正序排列当前页。相对时间以第一页查询时刻为准。
+
+按联系人查询时，`sender_id` 优先于 `name`。单聊按完整 UID 匹配参与者，包含双方发言，群聊仅返回该 UID 的发言。
 
 > `since` / `until` 支持相对时间（`30m`、`24h`、`7d`、`2w`）、`YYYY-MM-DD`、`RFC3339` 或时间戳；留空则按最新时间直接返回。
 
@@ -99,6 +103,7 @@ go build -o dingkb.exe .
 | 配置与运行状态 | Windows `%APPDATA%\DingKB` · Linux `~/.config/DingKB` · macOS `~/Library/Application Support/DingKB` |
 
 - **全量热备份**：在网页「管理 → 资源占用」点击 **全量打包导出 (.zip)**，或执行 `dingkb backup`。通过 SQLite `VACUUM INTO` 热快照 + 混合压缩策略（数据库/文本 `Deflate`，图片/音视频 `Store` 直存）高速流式生成，内含 `manifest.json`（含 `SHA-256` 校验）、数据库、全部静态资源与配置。
+- 请将备份保存到知识库的 `attachments`、`thumbnails`、`avatars` 目录之外，避免备份包含自身。
 - 备份包内的 `config/config.json` 含本机 API Token，请仅保存在个人私有存储中。
 
 ---

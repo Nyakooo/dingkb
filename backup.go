@@ -73,8 +73,23 @@ func writeFullBackup(w io.Writer, db *sql.DB, root, cfgDir string) (backupManife
 		return manifest, fmt.Errorf("生成数据库热快照失败: %w", err)
 	}
 
-	_ = db.QueryRow(`SELECT count(*) FROM conversations`).Scan(&manifest.Conversations)
-	_ = db.QueryRow(`SELECT count(*) FROM messages`).Scan(&manifest.Messages)
+	snapshot, err := sql.Open("sqlite", snapPath)
+	if err != nil {
+		return manifest, fmt.Errorf("打开备份快照失败: %w", err)
+	}
+	err = snapshot.QueryRow(`SELECT (SELECT count(*) FROM conversations), (SELECT count(*) FROM messages)`).Scan(&manifest.Conversations, &manifest.Messages)
+	snapshot.Close()
+	if err != nil {
+		return manifest, fmt.Errorf("统计备份快照失败: %w", err)
+	}
+
+	var output fs.FileInfo
+	if file, ok := w.(fs.File); ok {
+		output, err = file.Stat()
+		if err != nil {
+			return manifest, err
+		}
+	}
 
 	zw := zip.NewWriter(w)
 	buf := make([]byte, 32*1024)
@@ -86,6 +101,9 @@ func writeFullBackup(w io.Writer, db *sql.DB, root, cfgDir string) (backupManife
 		}
 		if !info.Mode().IsRegular() {
 			return 0, "", nil
+		}
+		if output != nil && os.SameFile(output, info) {
+			return 0, "", fmt.Errorf("备份输出不能位于被打包的资源目录内，请更换输出目录")
 		}
 		f, err := os.Open(srcPath)
 		if err != nil {

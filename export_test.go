@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func fixture(t *testing.T) *chatStore {
+func fixture(t testing.TB) *chatStore {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "db")
 	db, e := sql.Open("sqlite", p)

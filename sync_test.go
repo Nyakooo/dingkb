@@ -1,0 +1,93 @@
+package main
+
+import (
+	"database/sql"
+	"testing"
+)
+
+func changeSource(t testing.TB, s *chatStore, query string) {
+	t.Helper()
+	var path string
+	if err := s.db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(query); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runSync(t testing.TB, c config, s *chatStore, want int) {
+	t.Helper()
+	n, err := syncSQLite(t.Context(), c, s, nil)
+	if err != nil || n != want {
+		t.Fatalf("sync added %d, want %d, err %v", n, want, err)
+	}
+}
+
+func TestSyncRename(t *testing.T) {
+	for _, tc := range []struct{ name, sql string }{
+		{"no_new_messages", "UPDATE tbconversation SET title='新群名'"},
+		{"all_recalled", "UPDATE tbconversation SET title='新群名'; UPDATE tbmsg_000 SET recallStatus=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t)
+			c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+			runSync(t, c, s, 1)
+			changeSource(t, s, tc.sql)
+			runSync(t, c, s, 0)
+			db, err := openStore(c.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var name string
+			if err = db.QueryRow("SELECT name FROM conversations WHERE id='chat'").Scan(&name); err != nil || name != "新群名" {
+				t.Fatalf("name=%s err=%v", name, err)
+			}
+		})
+	}
+}
+
+const addHistory = `WITH RECURSIVE seq(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+ INSERT INTO tbmsg_000 SELECT i,i+100,'chat',7,1,'{"text":"历史文本消息 '||i||'"}','','',1733014800000+i,0 FROM seq`
+
+func BenchmarkSyncHistory(b *testing.B) {
+	s := fixture(b)
+	c := config{Root: b.TempDir(), DataDir: b.TempDir()}
+	changeSource(b, s, addHistory)
+	runSync(b, c, s, 10000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		runSync(b, c, s, 0)
+	}
+}
+
+func TestSyncAcrossBatches(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	changeSource(t, s, `WITH RECURSIVE seq(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM seq WHERE i<=1000)
+ INSERT INTO tbmsg_000 SELECT i,i+100,'chat',7,1,'{"text":"新消息"}','','',1733014800000+i,0 FROM seq;
+ ALTER TABLE tbmsg_000 ADD COLUMN atIds TEXT;
+ UPDATE tbmsg_000 SET extension='{"sourceMessageId":"101"}', atIds='{"10000001":"李四"}' WHERE primaryKey=1001`)
+	runSync(t, c, s, 1001)
+	changeSource(t, s, `UPDATE tbmsg_000 SET extension='', content='{"text":"已编辑 @10000001"}' WHERE primaryKey=1`)
+	runSync(t, c, s, 0)
+	db, err := openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var body, reactions, reply string
+	if err = db.QueryRow("SELECT body,reactions FROM messages WHERE key='chat:1'").Scan(&body, &reactions); err != nil || body != "已编辑 @李四" || reactions != "" {
+		t.Fatalf("body=%q reactions=%q err=%v", body, reactions, err)
+	}
+	if err = db.QueryRow("SELECT reply_to FROM messages WHERE key='chat:1001'").Scan(&reply); err != nil || reply != "chat:1" {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -38,6 +39,17 @@ func readItemsProgress(s *chatStore, progress func(string, int, int)) ([]item, e
 const profileNameExpr = `CASE WHEN coalesce(u.realName,'')<>'' AND coalesce(u.nick,'')<>'' AND u.realName<>u.nick THEN u.realName||'('||u.nick||')' ELSE coalesce(nullif(u.realName,''),nullif(u.nick,''),'') END`
 
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
+	var out []item
+	err := scanItems(context.Background(), s, uid, progress, nil, func(batch []item) error {
+		out = append(out, batch...)
+		return nil
+	})
+	return out, err
+}
+
+const scanBatchSize = 1000
+
+func messageSource(s *chatStore) string {
 	query := []string{}
 	for _, t := range s.tables {
 		creatorExpr := "0"
@@ -50,187 +62,266 @@ func readItemsForUser(s *chatStore, uid string, progress func(string, int, int))
 		}
 		query = append(query, fmt.Sprintf(`SELECT primaryKey,mid,cid,senderId,contentType,%s AS creatorType,content,attachments,extension,%s AS atIds,createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0`, creatorExpr, atExpr, t))
 	}
-	rows, e := s.db.Query(`SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0),coalesce(c.title,''),coalesce(c.type,0),` + profileNameExpr + ` FROM (` + strings.Join(query, " UNION ALL ") + `) m LEFT JOIN tbconversation c ON c.cid=m.cid LEFT JOIN tbuser_profile_v2 u ON u.uid=m.senderId ORDER BY m.createdAt,m.primaryKey`)
-	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	out := []item{}
-	for rows.Next() {
-		var x item
-		var pk any
-		var sender sql.NullInt64
-		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.creatorType, &x.raw, &x.attachments, &x.extension, &x.atIDs, &x.timestamp, &x.title, &x.conversationType, &x.sender); e != nil {
-			return nil, e
-		}
-		if x.cid == "" || x.timestamp <= 0 {
-			return nil, fmt.Errorf("消息缺少会话或时间，无法安全导出")
-		}
-		x.key = x.cid + ":" + fmt.Sprint(pk)
-		if x.sender == "" && sender.Valid {
-			x.sender = fmt.Sprint(sender.Int64)
-		}
-		if sender.Valid {
-			x.senderID = fmt.Sprint(sender.Int64)
-		}
-		if x.sender == "" {
-			x.sender = "未知发送人"
-		}
-		if x.title == "" {
-			x.title = x.cid
-		}
-		x.text = messageText(x.kind, x.raw, x.extension)
-		if x.creatorType == 2 || systemNotice(x.extension) || selfOnlyNotice(x.text, x.senderID, uid) {
-			x.notice = true
-			if md := noticeMarkdown(x.attachments); md != "" {
-				x.text = plainTemplateText(md)
-			}
-		}
-		out = append(out, x)
-		if progress != nil && len(out)%256 == 0 {
-			progress("扫描聊天记录", len(out), 0)
-		}
-	}
-	if e = rows.Err(); e != nil {
-		return nil, e
-	}
-	rows.Close()
+
+	return "(" + strings.Join(query, " UNION ALL ") + ")"
+}
+
+func loadChatProfiles(ctx context.Context, s *chatStore) (map[string]string, error) {
 	profiles := map[string]string{}
-	profileRows, err := s.db.Query(`SELECT uid, ` + profileNameExpr + ` FROM tbuser_profile_v2 u`)
+	profileRows, err := s.db.QueryContext(ctx, `SELECT uid, `+profileNameExpr+` FROM tbuser_profile_v2 u`)
 	if err != nil {
 		return nil, err
 	}
+	defer profileRows.Close()
 	for profileRows.Next() {
 		var id, name string
 		if err = profileRows.Scan(&id, &name); err != nil {
-			profileRows.Close()
 			return nil, err
 		}
 		if name != "" {
 			profiles[id] = name
 		}
 	}
-	if err = profileRows.Err(); err != nil {
-		profileRows.Close()
+	return profiles, profileRows.Err()
+}
+
+func loadChatConversations(ctx context.Context, s *chatStore, uid string, profiles map[string]string) (map[string]chatConversation, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT cid,coalesce(title,''),coalesce(type,0) FROM tbconversation WHERE cid IS NOT NULL`)
+	if err != nil {
 		return nil, err
 	}
-	profileRows.Close()
-	midToKey := make(map[string]string, len(out))
-	for i := range out {
-		out[i].reactions = reactionJSON(out[i].extension, profiles)
-		if out[i].mid != nil {
-			midToKey[out[i].cid+"\x00"+fmt.Sprint(out[i].mid)] = out[i].key
+	defer rows.Close()
+	out := map[string]chatConversation{}
+	for rows.Next() {
+		var c chatConversation
+		if err := rows.Scan(&c.CID, &c.Title, &c.Type); err != nil {
+			return nil, err
 		}
-	}
-	for i := range out {
-		if srcMid := replySourceMid(out[i].extension); srcMid != "" {
-			if target := midToKey[out[i].cid+"\x00"+srcMid]; target != "" && target != out[i].key {
-				out[i].replyTo = target
-			}
-		}
-	}
-	if uid != "" {
-		for i := range out {
-			if out[i].conversationType != 1 {
-				continue
-			}
-			parts := strings.Split(out[i].cid, ":")
-			if len(parts) != 2 {
-				continue
-			}
-			other := ""
-			if parts[0] == uid {
-				other = parts[1]
-			} else if parts[1] == uid {
-				other = parts[0]
-			}
-			if name := profiles[other]; name != "" {
-				out[i].title = name
+		if uid != "" && c.Type == 1 {
+			if a, b, ok := strings.Cut(c.CID, ":"); ok {
+				other := ""
+				if a == uid {
+					other = b
+				} else if b == uid {
+					other = a
+				}
+				if name := profiles[other]; name != "" {
+					c.Title = name
+				}
 			}
 		}
+		out[c.CID] = c
 	}
-	// 新版钉钉的资料表不再写 realName，真实姓名只出现在回复/引用的元数据与 @ 列表中。
-	names := displayNameMap(out)
-	if len(names) > 0 {
-		for i := range out {
-			if name := names[out[i].senderID]; name != "" {
-				out[i].sender = cleanDisplayName(name)
-			}
+	return out, rows.Err()
+}
+
+// consume 返回后复用批次缓冲区。跨批次的引用、姓名和卡片先统一收集。
+func scanItems(ctx context.Context, s *chatStore, uid string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
+	source := messageSource(s)
+	profiles, err := loadChatProfiles(ctx, s)
+	if err != nil {
+		return err
+	}
+	conversations, err := loadChatConversations(ctx, s, uid, profiles)
+	if err != nil {
+		return err
+	}
+	// 先收集跨批次依赖，只有存在引用时才建立消息 ID 索引。
+	names := map[string]string{}
+	var cards []item
+	replies := map[string]string{}
+	meta, err := s.db.QueryContext(ctx, `SELECT cid,coalesce(contentType,0),coalesce(content,''),coalesce(attachments,''),coalesce(extension,''),coalesce(atIds,'') FROM `+source+` WHERE contentType=2950 OR atIds<>'' OR instr(content,'atOpenIds') OR instr(attachments,'sourceNick') OR instr(extension,'sourceMessageId') ORDER BY createdAt,primaryKey`)
+	if err != nil {
+		return err
+	}
+	defer meta.Close()
+	for meta.Next() {
+		var x item
+		if err = meta.Scan(&x.cid, &x.kind, &x.raw, &x.attachments, &x.extension, &x.atIDs); err != nil {
+			return err
+		}
+		collectDisplayNames(names, x)
+		if mid := replySourceMid(x.extension); mid != "" {
+			replies[x.cid+"\x00"+mid] = ""
+		}
+		if x.kind == 2950 && prepare != nil {
+			cards = append(cards, item{kind: x.kind, raw: x.raw})
 		}
 	}
-	for i := range out {
-		if strings.Contains(out[i].text, "@") {
-			out[i].text = resolveAtMentions(out[i].text, out[i].atIDs, names, profiles)
+	if err = meta.Err(); err != nil {
+		return err
+	}
+	if len(replies) > 0 {
+		if err := resolveReplyKeys(ctx, s, source, replies); err != nil {
+			return err
+		}
+	}
+	if prepare != nil {
+		if err = prepare(conversations, cards); err != nil {
+			return err
 		}
 	}
 	var imageTable bool
-	if e := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_image_info')`).Scan(&imageTable); e != nil {
-		return nil, e
+	if e := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_image_info')`).Scan(&imageTable); e != nil {
+		return e
 	}
-	if progress != nil {
-		progress("解析图片信息", 0, len(out))
+
+	rows, e := s.db.QueryContext(ctx, `SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0) FROM `+source+` m ORDER BY m.createdAt,m.primaryKey`)
+	if e != nil {
+		return e
 	}
-	for i := range out {
-		if progress != nil && i%128 == 0 {
-			progress("解析图片信息", i, len(out))
+	defer rows.Close()
+	batch := make([]item, 0, scanBatchSize)
+	scanned := 0
+	for rows.Next() {
+		var x item
+		var pk any
+		var sender sql.NullInt64
+		if e = rows.Scan(&pk, &x.mid, &x.cid, &sender, &x.kind, &x.creatorType, &x.raw, &x.attachments, &x.extension, &x.atIDs, &x.timestamp); e != nil {
+			return e
 		}
-		if out[i].kind == 2 || strings.Contains(out[i].text, "[图片]") {
-			if imageTable {
-				ir, e := s.db.Query(`SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, out[i].cid, out[i].mid)
-				if e != nil {
-					return nil, e
-				}
-				for ir.Next() {
-					var p, remote sql.NullString
-					if e = ir.Scan(&p, &remote); e != nil {
-						ir.Close()
-						return nil, e
-					}
-					if p.String != "" || remote.String != "" {
-						name := filepath.Base(p.String)
-						if p.String == "" {
-							name = "图片"
-						}
-						out[i].images = append(out[i].images, attachment{name: name, path: p.String, remote: remote.String})
-					}
-				}
-				e = ir.Err()
+		if x.cid == "" || x.timestamp <= 0 {
+			return fmt.Errorf("消息缺少会话或时间，无法安全导出")
+		}
+		x.key = x.cid + ":" + fmt.Sprint(pk)
+
+		if sender.Valid {
+			x.senderID = strconv.FormatInt(sender.Int64, 10)
+			x.sender = profiles[x.senderID]
+			if x.sender == "" {
+				x.sender = x.senderID
+			}
+		}
+		if x.sender == "" {
+			x.sender = "未知发送人"
+		}
+		conv := conversations[x.cid]
+		x.title, x.conversationType = conv.Title, conv.Type
+		if x.title == "" {
+			x.title = x.cid
+		}
+		x.text = messageText(x.kind, x.raw, x.extension)
+		if x.creatorType == 2 || (x.extension != "" && systemNotice(x.extension)) || selfOnlyNotice(x.text, x.senderID, uid) {
+			x.notice = true
+			if md := noticeMarkdown(x.attachments); md != "" {
+				x.text = plainTemplateText(md)
+			}
+		}
+
+		x.reactions = reactionJSON(x.extension, profiles)
+		if mid := replySourceMid(x.extension); mid != "" {
+			if target := replies[x.cid+"\x00"+mid]; target != x.key {
+				x.replyTo = target
+			}
+		}
+		if name := names[x.senderID]; name != "" {
+			x.sender = cleanDisplayName(name)
+		}
+		if strings.Contains(x.text, "@") {
+			x.text = resolveAtMentions(x.text, x.atIDs, names, profiles)
+		}
+		if x.kind == 2 || strings.Contains(x.text, "[图片]") {
+			if err := loadItemImages(ctx, s, &x, imageTable); err != nil {
+				return err
+			}
+		}
+		batch = append(batch, x)
+		scanned++
+		if progress != nil && scanned%256 == 0 {
+			progress("扫描聊天记录", scanned, 0)
+		}
+		if len(batch) == scanBatchSize {
+			if err := consume(batch); err != nil {
+				return err
+			}
+			clear(batch)
+			batch = batch[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(batch) > 0 {
+		return consume(batch)
+	}
+	return nil
+}
+
+func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies map[string]string) error {
+	ids, err := s.db.QueryContext(ctx, "SELECT cid,mid,primaryKey FROM "+source+" WHERE mid IS NOT NULL ORDER BY createdAt,primaryKey")
+	if err != nil {
+		return err
+	}
+	defer ids.Close()
+	for ids.Next() {
+		var cid, mid, pk string
+		if err = ids.Scan(&cid, &mid, &pk); err != nil {
+			return err
+		}
+		k := cid + "\x00" + mid
+		if _, ok := replies[k]; ok {
+			replies[k] = cid + ":" + pk
+		}
+	}
+	return ids.Err()
+}
+
+func loadItemImages(ctx context.Context, s *chatStore, x *item, imageTable bool) error {
+	if imageTable {
+		ir, e := s.db.QueryContext(ctx, `SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, x.cid, x.mid)
+		if e != nil {
+			return e
+		}
+		for ir.Next() {
+			var p, remote sql.NullString
+			if e = ir.Scan(&p, &remote); e != nil {
 				ir.Close()
-				if e != nil {
-					return nil, e
-				}
+				return e
 			}
-			if len(out[i].images) == 0 {
-				var c struct {
-					Filepath string `json:"filepath"`
-					Filename string `json:"filename"`
-					URL      string `json:"url"`
-					PicURL   string `json:"picUrl"`
+			if p.String != "" || remote.String != "" {
+				name := filepath.Base(p.String)
+				if p.String == "" {
+					name = "图片"
 				}
-				if json.Unmarshal([]byte(out[i].raw), &c) == nil {
-					remote := strings.TrimSpace(c.URL)
-					if remote == "" {
-						remote = strings.TrimSpace(c.PicURL)
-					}
-					if _, err := allowedRemote(remote); err != nil {
-						remote = ""
-					}
-					fp := strings.TrimSpace(c.Filepath)
-					if fp != "" || remote != "" {
-						name := c.Filename
-						if name == "" && fp != "" {
-							name = filepath.Base(fp)
-						}
-						if name == "" {
-							name = "图片.jpg"
-						}
-						out[i].images = append(out[i].images, attachment{name: name, path: fp, remote: remote, image: true})
-					}
+				x.images = append(x.images, attachment{name: name, path: p.String, remote: remote.String})
+			}
+		}
+		e = ir.Err()
+		ir.Close()
+		if e != nil {
+			return e
+		}
+	}
+	if len(x.images) == 0 {
+		var c struct {
+			Filepath string `json:"filepath"`
+			Filename string `json:"filename"`
+			URL      string `json:"url"`
+			PicURL   string `json:"picUrl"`
+		}
+		if json.Unmarshal([]byte(x.raw), &c) == nil {
+			remote := strings.TrimSpace(c.URL)
+			if remote == "" {
+				remote = strings.TrimSpace(c.PicURL)
+			}
+			if _, err := allowedRemote(remote); err != nil {
+				remote = ""
+			}
+			fp := strings.TrimSpace(c.Filepath)
+			if fp != "" || remote != "" {
+				name := c.Filename
+				if name == "" && fp != "" {
+					name = filepath.Base(fp)
 				}
+				if name == "" {
+					name = "图片.jpg"
+				}
+				x.images = append(x.images, attachment{name: name, path: fp, remote: remote, image: true})
 			}
 		}
 	}
-	return out, nil
+
+	return nil
 }
 
 type attachment struct {
@@ -243,50 +334,54 @@ type attachment struct {
 func displayNameMap(items []item) map[string]string {
 	names := map[string]string{}
 	for _, x := range items {
-		if x.atIDs != "" {
-			var m map[string]string
-			if json.Unmarshal([]byte(x.atIDs), &m) == nil {
-				for uid, name := range m {
-					if uid != "10" {
-						betterName(names, uid, name)
-					}
-				}
-			}
-		}
-		if strings.Contains(x.raw, "atOpenIds") {
-			var v any
-			if json.Unmarshal([]byte(x.raw), &v) == nil {
-				harvestNames(v, names, 0)
-			}
-		}
-		if !strings.Contains(x.attachments, "sourceNick") {
-			continue
-		}
-		var ext map[string]any
-		if json.Unmarshal([]byte(x.extension), &ext) != nil {
-			continue
-		}
-		uid := stringField(ext["sourceSenderId"])
-		if uid == "" {
-			continue
-		}
-		var raw []any
-		if json.Unmarshal([]byte(x.attachments), &raw) != nil {
-			continue
-		}
-		for _, v := range raw {
-			m := objectValue(v)
-			if m == nil {
-				continue
-			}
-			if e := objectValue(m["extension"]); e != nil {
-				if name := stringField(e["sourceNick"]); name != "" {
+		collectDisplayNames(names, x)
+	}
+	return names
+}
+
+func collectDisplayNames(names map[string]string, x item) {
+	if x.atIDs != "" {
+		var m map[string]string
+		if json.Unmarshal([]byte(x.atIDs), &m) == nil {
+			for uid, name := range m {
+				if uid != "10" {
 					betterName(names, uid, name)
 				}
 			}
 		}
 	}
-	return names
+	if strings.Contains(x.raw, "atOpenIds") {
+		var v any
+		if json.Unmarshal([]byte(x.raw), &v) == nil {
+			harvestNames(v, names, 0)
+		}
+	}
+	if !strings.Contains(x.attachments, "sourceNick") {
+		return
+	}
+	var ext map[string]any
+	if json.Unmarshal([]byte(x.extension), &ext) != nil {
+		return
+	}
+	uid := stringField(ext["sourceSenderId"])
+	if uid == "" {
+		return
+	}
+	var raw []any
+	if json.Unmarshal([]byte(x.attachments), &raw) != nil {
+		return
+	}
+	for _, v := range raw {
+		m := objectValue(v)
+		if m == nil {
+			continue
+		}
+		if e := objectValue(m["extension"]); e != nil {
+			if name := stringField(e["sourceNick"]); name != "" {
+				betterName(names, uid, name)
+			}
+		}
+	}
 }
 
 var atUIDPattern = regexp.MustCompile(`@(\d+)`)

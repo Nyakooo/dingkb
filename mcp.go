@@ -69,6 +69,7 @@ func mcpToolDefinitions() []mcpToolDef {
 					"until":           map[string]any{"type": "string", "description": "截止时间，格式同 since"},
 					"include_notice":  map[string]any{"type": "boolean", "default": false, "description": "是否包含系统通知，默认 false"},
 					"limit":           map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "返回条数上限，默认 50，最大 200"},
+					"cursor":          map[string]any{"type": "string", "description": serviceCursorDesc},
 					"order":           map[string]any{"type": "string", "enum": []string{"desc", "asc"}, "default": "desc", "description": "排序：desc（最新在前，默认）或 asc（时间正序）"},
 				},
 			},
@@ -92,12 +93,13 @@ func mcpToolDefinitions() []mcpToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"name":      map[string]any{"type": "string", "description": "联系人姓名或昵称（模糊匹配；与 sender_id 至少填一个）"},
-					"sender_id": map[string]any{"type": "string", "description": "精确发送人 UID（可选，与 name 至少填一个）"},
+					"sender_id": map[string]any{"type": "string", "description": "精确联系人 UID，优先于 name，单聊包含双方消息"},
 					"scope":     map[string]any{"type": "string", "enum": []string{"all", "direct", "group"}, "default": "all", "description": "范围：all（默认，单聊+群聊发言）/ direct（仅单聊）/ group（仅群聊发言）"},
 					"since":     map[string]any{"type": "string", "description": "起始时间（可选，如 24h、7d、30d、YYYY-MM-DD；留空按最新返回不限时间）"},
 					"until":     map[string]any{"type": "string", "description": "截止时间（可选）"},
 					"q":         map[string]any{"type": "string", "description": "可选关键词过滤"},
 					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "返回条数上限，默认 50，最大 200"},
+					"cursor":    map[string]any{"type": "string", "description": serviceCursorDesc},
 					"order":     map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "default": "asc", "description": "排序：asc（默认，时间正序方便阅读）或 desc（最新在前）"},
 				},
 			},
@@ -115,6 +117,7 @@ func mcpToolDefinitions() []mcpToolDef {
 					"until":           map[string]any{"type": "string", "description": "截止时间（可选）"},
 					"q":               map[string]any{"type": "string", "description": "可选关键词过滤"},
 					"limit":           map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "返回条数上限，默认 50，最大 200"},
+					"cursor":          map[string]any{"type": "string", "description": serviceCursorDesc},
 					"order":           map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "default": "asc", "description": "排序：asc（默认，时间正序方便阅读）或 desc（最新在前）"},
 				},
 			},
@@ -197,47 +200,19 @@ func handleMCPCallTool(db *sql.DB, rawParams json.RawMessage) (any, *mcpError) {
 		}
 		return mcpToolResult(record, false), nil
 
-	case "get_person_recent_messages":
-		var in struct {
-			Name     string `json:"name"`
-			SenderID string `json:"sender_id"`
-			Scope    string `json:"scope"`
-			Since    string `json:"since"`
-			Until    string `json:"until"`
-			Query    string `json:"q"`
-			Order    string `json:"order"`
-			Limit    int    `json:"limit"`
-		}
+	case "get_person_recent_messages", "get_group_recent_messages":
+		var in recentQuery
 		if err := json.Unmarshal(args, &in); err != nil {
 			return mcpToolResult(map[string]string{"error": "参数格式错误: " + err.Error()}, true), nil
 		}
 		if strings.TrimSpace(in.Order) == "" {
 			in.Order = "asc"
 		}
-		res, err := servicePersonRecent(db, in.Name, in.SenderID, in.Scope, in.Since, in.Until, in.Query, in.Order, in.Limit)
-		if err != nil {
-			return mcpToolResult(map[string]string{"error": err.Error()}, true), nil
+		query := servicePersonRecent
+		if params.Name == "get_group_recent_messages" {
+			query = serviceGroupRecent
 		}
-		return mcpToolResult(res, false), nil
-
-	case "get_group_recent_messages":
-		var in struct {
-			Name           string `json:"name"`
-			ConversationID string `json:"conversation_id"`
-			Sender         string `json:"sender"`
-			Since          string `json:"since"`
-			Until          string `json:"until"`
-			Query          string `json:"q"`
-			Order          string `json:"order"`
-			Limit          int    `json:"limit"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return mcpToolResult(map[string]string{"error": "参数格式错误: " + err.Error()}, true), nil
-		}
-		if strings.TrimSpace(in.Order) == "" {
-			in.Order = "asc"
-		}
-		res, err := serviceGroupRecent(db, in.Name, in.ConversationID, in.Sender, in.Since, in.Until, in.Query, in.Order, in.Limit)
+		res, err := query(db, in)
 		if err != nil {
 			return mcpToolResult(map[string]string{"error": err.Error()}, true), nil
 		}

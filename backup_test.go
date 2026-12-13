@@ -61,6 +61,10 @@ func TestWriteFullBackupAndHTTPDownload(t *testing.T) {
 		}
 	}
 
+	// 让源连接的统计与 VACUUM INTO 生成的主库快照不同。
+	if _, err = db.Exec(`CREATE TEMP TABLE conversations AS SELECT * FROM main.conversations LIMIT 0; CREATE TEMP TABLE messages AS SELECT * FROM main.messages LIMIT 0`); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	manifest, err := writeFullBackup(&buf, db, rootDir, cfgDir)
 	if err != nil {
@@ -163,5 +167,48 @@ func TestWriteFullBackupAndHTTPDownload(t *testing.T) {
 	}
 	if _, err = zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len())); err != nil {
 		t.Fatalf("HTTP 返回的 ZIP 无法解析: %v", err)
+	}
+}
+
+type boundedBackupFile struct {
+	*os.File
+	left int
+}
+
+func (f *boundedBackupFile) Write(p []byte) (int, error) {
+	if len(p) > f.left {
+		return 0, io.ErrShortWrite
+	}
+	f.left -= len(p)
+	return f.File.Write(p)
+}
+
+func TestBackupRejectsOwnOutput(t *testing.T) {
+	root := t.TempDir()
+	db, err := openStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`CREATE TABLE padding AS SELECT randomblob(16384)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"attachments", "avatars", "thumbnails"} {
+		t.Run(sub, func(t *testing.T) {
+			dir := filepath.Join(root, sub, "nested")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			out, err := os.CreateTemp(dir, ".dingkb-backup-*.zip")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(out.Name())
+			defer out.Close()
+			_, err = writeFullBackup(&boundedBackupFile{out, 1 << 20}, db, root, "")
+			if err == nil || !strings.Contains(err.Error(), "备份输出") {
+				t.Fatalf("应拒绝打包自身，实际 %v", err)
+			}
+		})
 	}
 }

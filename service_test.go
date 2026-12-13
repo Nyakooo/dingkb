@@ -236,11 +236,11 @@ func TestPersonRecentScopeAllIncludesAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allRes, err := servicePersonRecent(db, "张三", "", "all", "7d", "", "", "asc", 20)
+	allRes, err := servicePersonRecent(db, recentQuery{Name: "张三", Scope: "all", Since: "7d", Order: "asc", Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	directRes, err := servicePersonRecent(db, "张三", "", "direct", "7d", "", "", "asc", 20)
+	directRes, err := servicePersonRecent(db, recentQuery{Name: "张三", Scope: "direct", Since: "7d", Order: "asc", Limit: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,5 +256,113 @@ func TestPersonRecentScopeAllIncludesAssets(t *testing.T) {
 	aDirect := findAssets(directRes.Messages, "100:200:1")
 	if len(aAll) != 1 || len(aDirect) != 1 || aAll[0] != aDirect[0] {
 		t.Fatalf("scope=all 与 scope=direct 的附件不一致: all=%+v direct=%+v", aAll, aDirect)
+	}
+}
+
+func TestPersonExactUID(t *testing.T) {
+	_, dir := seedServiceDB(t)
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body) VALUES('reply','100:200','我','100',1,'回复')`); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	registerWorkerServiceRoutes(mux, db, "")
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"sender_id=20", 0}, {"sender_id=00", 0}, {"sender_id=10", 0},
+		{"sender_id=20&name=" + url.QueryEscape("张三"), 0},
+		{"sender_id=200&scope=direct", 2}, {"sender_id=100&scope=direct", 2},
+		{"sender_id=200", 4}, {"sender_id=200&scope=group", 2},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("GET", "http://localhost:47639/api/v1/person/recent?"+tc.query, nil))
+		var page messageQueryResult
+		if err = json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Count != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.query, page.Count, tc.want)
+		}
+	}
+}
+
+func TestMessagePaginationRESTAndMCP(t *testing.T) {
+	_, dir := seedServiceDB(t)
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`UPDATE messages SET timestamp=1234567890123`); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	registerWorkerServiceRoutes(mux, db, "")
+	for _, tc := range []struct{ path, tool, param, value, first, last string }{
+		{"messages", "query_messages", "kind", "group", "g1:2,g1:3", "g1:1"},
+		{"person/recent", "get_person_recent_messages", "sender_id", "200", "g1:1,g1:3", "100:200:1"},
+		{"group/recent", "get_group_recent_messages", "conversation_id", "g1", "g1:2,g1:3", "g1:1"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			get := func(cursor string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest("GET", "http://localhost:47639/api/v1/"+tc.path+"?limit=2&order=asc&"+tc.param+"="+tc.value+"&cursor="+url.QueryEscape(cursor), nil))
+				return rec
+			}
+			var page messageQueryResult
+			res := get("")
+			if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+				t.Fatal(err)
+			}
+			if !page.HasMore || page.NextCursor == "" || len(page.Messages) != 2 || page.Messages[0].Key+","+page.Messages[1].Key != tc.first {
+				t.Fatalf("first page: %s", res.Body.String())
+			}
+			if get("bad!").Code != http.StatusBadRequest {
+				t.Fatal("invalid cursor accepted")
+			}
+			res = get(page.NextCursor)
+			var last messageQueryResult
+			if err := json.Unmarshal(res.Body.Bytes(), &last); err != nil || last.HasMore || last.Count != 1 || last.Messages[0].Key != tc.last || strings.Contains(res.Body.String(), "next_cursor") {
+				t.Fatalf("last page: %s", res.Body.String())
+			}
+			raw, _ := json.Marshal(map[string]any{"name": tc.tool, "arguments": map[string]any{tc.param: tc.value, "cursor": page.NextCursor, "order": "asc", "limit": 2}})
+			mcp, rpcErr := handleMCPCallTool(db, raw)
+			if rpcErr != nil {
+				t.Fatal(rpcErr)
+			}
+			got, ok := mcp.(map[string]any)["structuredContent"].(messageQueryResult)
+			if !ok || got.HasMore || got.Count != 1 || got.Messages[0].Key != tc.last {
+				t.Fatalf("MCP page: %+v", mcp)
+			}
+		})
+	}
+}
+
+func TestMessageCursorKeepsTimeWindow(t *testing.T) {
+	_, dir := seedServiceDB(t)
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	f := messageQuery{Since: "7d", Limit: 2}
+	first, err := serviceQueryMessagesAt(db, f, now)
+	if err != nil || !first.HasMore || first.Count != 2 {
+		t.Fatalf("first: %+v, %v", first, err)
+	}
+	if _, err = db.Exec(`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES('new','g1','我',?,'新增消息')`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	f.Cursor = first.NextCursor
+	last, err := serviceQueryMessagesAt(db, f, now.AddDate(0, 0, 8))
+	if err != nil || last.HasMore || last.Count != 1 || last.Messages[0].Key != "100:200:1" {
+		t.Fatalf("last: %+v, %v", last, err)
 	}
 }

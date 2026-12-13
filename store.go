@@ -280,43 +280,145 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	if progress != nil {
 		progress("读取并解析聊天记录", 0, 0)
 	}
-	items, e := readItemsForUser(s, c.UID, progress)
-	if e != nil {
-		return 0, e
-	}
-	// 日历卡片消息本身只带 cardInstanceId，用本机日历库补全标题与时间。
-	if cal := loadCalendarEvents(c); cal != nil {
-		for i := range items {
-			if text, ok := cal.scheduleText(items[i].raw); ok {
-				items[i].text = text
+	var candidates map[string][]string
+	getCandidates := func() map[string][]string {
+		if candidates == nil {
+			if progress != nil {
+				progress("扫描本机资源缓存", 0, 0)
 			}
+			candidates = cacheCandidates(c.DataDir)
 		}
+		return candidates
 	}
-	if progress != nil {
-		progress("读取已加载的钉钉卡片", 0, 0)
-	}
-	known, e := loadStoredMessageStates(db)
-	if e != nil {
-		return 0, e
-	}
+
+	cal := loadCalendarEvents(c)
+	count := 0
 	cards, e := loadCachedCards(db)
 	if e != nil {
 		return 0, e
 	}
-	for id, card := range loadedCards(ctx, items) {
-		old, ok := cards[id]
-		if !ok || card.Modified > old.Modified || (card.Modified == old.Modified && card.Complete && !old.Complete) {
-			if !card.Complete && old.Complete {
-				card.PreviousComplete = old.Text
-			} else if !card.Complete {
-				card.PreviousComplete = old.PreviousComplete
-			}
-			cards[id] = card
-			if _, e = db.Exec(`INSERT INTO card_cache(card_id,raw,modified,complete,complete_raw) VALUES(?,?,?,?,CASE WHEN ? THEN ? ELSE '' END) ON CONFLICT(card_id) DO UPDATE SET raw=excluded.raw,modified=excluded.modified,complete=excluded.complete,complete_raw=CASE WHEN excluded.complete THEN excluded.raw ELSE card_cache.complete_raw END`, id, card.Raw, card.Modified, card.Complete, card.Complete, card.Raw); e != nil {
-				return 0, e
+	prepare := func(conversations map[string]chatConversation, items []item) error {
+		if err := refreshConversationNames(ctx, db, conversations); err != nil {
+			return err
+		}
+		if progress != nil {
+			progress("读取已加载的钉钉卡片", 0, 0)
+		}
+		for id, card := range loadedCards(ctx, items) {
+			old, ok := cards[id]
+			if !ok || card.Modified > old.Modified || (card.Modified == old.Modified && card.Complete && !old.Complete) {
+				if !card.Complete && old.Complete {
+					card.PreviousComplete = old.Text
+				} else if !card.Complete {
+					card.PreviousComplete = old.PreviousComplete
+				}
+				cards[id] = card
+				if _, e := db.Exec(`INSERT INTO card_cache(card_id,raw,modified,complete,complete_raw) VALUES(?,?,?,?,CASE WHEN ? THEN ? ELSE '' END) ON CONFLICT(card_id) DO UPDATE SET raw=excluded.raw,modified=excluded.modified,complete=excluded.complete,complete_raw=CASE WHEN excluded.complete THEN excluded.raw ELSE card_cache.complete_raw END`, id, card.Raw, card.Modified, card.Complete, card.Complete, card.Raw); e != nil {
+					return e
+				}
 			}
 		}
+
+		return nil
 	}
+	e = scanItems(ctx, s, c.UID, progress, prepare, func(items []item) error {
+		known, err := loadStoredMessageStates(db, items...)
+		if err != nil {
+			return err
+		}
+		if cal != nil {
+			for i := range items {
+				if text, ok := cal.scheduleText(items[i].raw); ok {
+					items[i].text = text
+				}
+			}
+		}
+		applyCards(items, cards, known)
+		preserveLoadedCards(items, known)
+		markUpgradeableImages(db, c.Root, items, known)
+		pending := pendingItems(items, known)
+		if len(pending) == 0 {
+			return nil
+		}
+		n, err := writeItems(ctx, db, c, pending, getCandidates, progress)
+		count += n
+		return err
+	})
+	if e != nil {
+		return count, e
+	}
+	if progress != nil {
+		progress("同步头像", 0, 0)
+	}
+	if e = syncAvatars(ctx, db, c, s, progress); e != nil {
+		return count, e
+	}
+	if progress != nil {
+		progress("检查缺失资源", 0, 0)
+	}
+	if e = backfillImageAssets(db); e != nil {
+		return count, e
+	}
+	var missingAssets int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE local_path=''`).Scan(&missingAssets); err != nil {
+		return count, err
+	}
+	if missingAssets > 0 {
+		if e = recoverMissingAssets(ctx, db, c.Root, getCandidates(), progress); e != nil {
+			return count, e
+		}
+	}
+	if progress != nil {
+		progress("尝试补充远程资源", 0, 0)
+	}
+	if e = downloadMissing(ctx, db, c.Root, progress); e != nil {
+		return count, e
+	}
+	if progress != nil {
+		progress("生成缩略图", 0, 0)
+	}
+	if e = generateThumbnails(ctx, db, c.Root, progress); e != nil {
+		return count, e
+	}
+	return count, nil
+}
+
+func refreshConversationNames(ctx context.Context, db *sql.DB, conversations map[string]chatConversation) error {
+	rows, err := db.QueryContext(ctx, "SELECT id,name FROM conversations")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var changes []chatConversation
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return err
+		}
+		if c := conversations[id]; c.Title != "" && c.Title != name {
+			changes = append(changes, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, c := range changes {
+		if _, err = tx.ExecContext(ctx, "UPDATE conversations SET name=? WHERE id=?", c.Title, c.CID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func applyCards(items []item, cards map[string]cardResult, known map[string]storedMessageState) {
 	for i := range items {
 		if items[i].kind != 2950 {
 			continue
@@ -340,19 +442,10 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			}
 		}
 	}
-	var candidates map[string][]string
-	getCandidates := func() map[string][]string {
-		if candidates == nil {
-			if progress != nil {
-				progress("扫描本机资源缓存", 0, 0)
-			}
-			candidates = cacheCandidates(c.DataDir)
-		}
-		return candidates
-	}
-	preserveLoadedCards(items, known)
-	markUpgradeableImages(db, c.Root, items, known)
-	items = pendingItems(items, known)
+}
+
+func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCandidates func() map[string][]string, progress func(string, int, int)) (int, error) {
+	var e error
 	count := 0
 	if progress != nil {
 		progress("写入 SQLite", 0, len(items))
@@ -488,43 +581,10 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			progress("写入 SQLite", end, len(items))
 		}
 	}
-	if progress != nil {
-		progress("同步头像", 0, 0)
-	}
-	if e = syncAvatars(ctx, db, c, s, progress); e != nil {
-		return count, e
-	}
-	if progress != nil {
-		progress("检查缺失资源", 0, 0)
-	}
-	if e = backfillImageAssets(db); e != nil {
-		return count, e
-	}
-	var missingAssets int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM assets WHERE local_path=''`).Scan(&missingAssets); err != nil {
-		return count, err
-	}
-	if missingAssets > 0 {
-		if e = recoverMissingAssets(ctx, db, c.Root, getCandidates(), progress); e != nil {
-			return count, e
-		}
-	}
-	if progress != nil {
-		progress("尝试补充远程资源", 0, 0)
-	}
-	if e = downloadMissing(ctx, db, c.Root, progress); e != nil {
-		return count, e
-	}
-	if progress != nil {
-		progress("生成缩略图", 0, 0)
-	}
-	if e = generateThumbnails(ctx, db, c.Root, progress); e != nil {
-		return count, e
-	}
+
 	return count, nil
 }
 
-// loadStoredMessageStates 返回本地消息的正文、表情与通知标记快照。
 type storedMessageState struct {
 	body           string
 	reactions      string
@@ -570,13 +630,30 @@ func preserveLoadedCards(items []item, known map[string]storedMessageState) {
 	}
 }
 
-func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) {
-	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''), CASE WHEN m.content_type IN (2900,2950) THEN coalesce(s.raw_content,'') ELSE '' END FROM messages m LEFT JOIN message_source s ON s.message_key=m.key`)
+func batchFilter(items []item) (string, []any) {
+	if len(items) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(items))
+	for i := range items {
+		args[i] = items[i].key
+	}
+	return " IN (" + strings.Repeat("?,", len(items)-1) + "?)", args
+}
+
+func loadStoredMessageStates(db *sql.DB, items ...item) (map[string]storedMessageState, error) {
+	filter, args := batchFilter(items)
+	where := ""
+	if filter != "" {
+		where = " WHERE m.key" + filter
+	}
+
+	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''), CASE WHEN m.content_type IN (2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END FROM messages m`+where, args...)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
-	out := map[string]storedMessageState{}
+	out := make(map[string]storedMessageState, len(items))
 	for rows.Next() {
 		var k string
 		var st storedMessageState
@@ -592,7 +669,21 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
-	dupRows, e := db.Query(`SELECT a.message_key FROM assets a JOIN messages m ON m.key=a.message_key WHERE m.content_type=2 GROUP BY a.message_key HAVING COUNT(*)>1`)
+	images := len(items) == 0
+	for i := range items {
+		if items[i].kind == 2 || items[i].kind == 3100 {
+			images = true
+			break
+		}
+	}
+	if !images {
+		return out, nil
+	}
+	assetFilter := ""
+	if filter != "" {
+		assetFilter = " AND a.message_key" + filter
+	}
+	dupRows, e := db.Query(`SELECT a.message_key FROM assets a JOIN messages m ON m.key=a.message_key WHERE m.content_type=2`+assetFilter+` GROUP BY a.message_key HAVING COUNT(*)>1`, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -610,7 +701,7 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 		return nil, e
 	}
 	// 图文混排（3100）若同一张图的多个缩放分辨率同时落库，也在下次同步时自动去重。
-	mixedRows, e := db.Query(`SELECT a.message_key, coalesce(r.url,'') FROM assets a JOIN messages m ON m.key=a.message_key LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE m.content_type=3100 AND a.kind='image' AND a.message_key IN (SELECT message_key FROM assets WHERE kind='image' GROUP BY message_key HAVING COUNT(*)>1)`)
+	mixedRows, e := db.Query(`SELECT a.message_key, coalesce(r.url,'') FROM assets a JOIN messages m ON m.key=a.message_key LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE m.content_type=3100 AND a.kind='image'`+assetFilter, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -641,7 +732,17 @@ func loadStoredMessageStates(db *sql.DB) (map[string]storedMessageState, error) 
 
 // markUpgradeableImages 标记本机已有更清晰图片源或新增远程链接的图片消息，使其在下次同步时自动升级。
 func markUpgradeableImages(db *sql.DB, root string, items []item, known map[string]storedMessageState) {
-	rows, err := db.Query(`SELECT a.message_key, a.local_path, coalesce(a.opt_status,''), coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.kind='image'`)
+	var args []any
+	for i := range items {
+		if items[i].kind == 2 || len(items[i].images) > 0 {
+			args = append(args, items[i].key)
+		}
+	}
+	if len(args) == 0 {
+		return
+	}
+	filter := " IN (" + strings.Repeat("?,", len(args)-1) + "?)"
+	rows, err := db.Query(`SELECT a.message_key, a.local_path, coalesce(a.opt_status,''), coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.kind='image' AND a.message_key`+filter, args...)
 	if err != nil {
 		return
 	}
@@ -708,7 +809,7 @@ func markUpgradeableImages(db *sql.DB, root string, items []item, known map[stri
 
 // pendingItems 只保留新增、正文、表情、通知标记、重复图片或可升级清晰度的消息。
 func pendingItems(items []item, known map[string]storedMessageState) []item {
-	out := make([]item, 0, len(items))
+	out := items[:0]
 	for _, x := range items {
 		old, ok := known[x.key]
 		if !ok || old.dupImageAssets || old.upgradeImage || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
