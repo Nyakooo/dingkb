@@ -41,8 +41,9 @@ func TestForwardedRecordFromStoredMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err := sqlMessages(db, "c", "", "m", 10)
-	if err != nil || len(page.Messages) != 1 || page.Messages[0].Body != "项目的聊天记录" ||
-		page.Messages[0].ForwardedSummary != "发送者：原始消息" {
+	if err != nil || len(page.Messages) != 2 || page.Messages[0].Key != "cal" ||
+		page.Messages[1].Key != "m" || page.Messages[1].Body != "项目的聊天记录" ||
+		page.Messages[1].ForwardedSummary != "发送者：原始消息" {
 		t.Fatalf("unexpected message page: %+v, %v", page, err)
 	}
 	handler := webHandler(nil, db, "")
