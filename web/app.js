@@ -1,6 +1,6 @@
 'use strict';
 const $=s=>document.querySelector(s),list=$('#conversations'),content=$('#content'),search=$('#search'),title=$('#title'),summary=$('#summary'),count=$('#count'),chatSearchEl=$('#chat-search'),chatNavEl=$('#chat-search-nav'),chatCountEl=$('#chat-search-count'),chatPrevEl=$('#chat-search-prev'),chatNextEl=$('#chat-search-next');
-let conversations=[],matches=[],category='all',selected=null,nextCursor='',loading=false,urls=[],searchID=0,openID=0,visibleCount=0,chatQuery='',chatMatches=[],chatIndex=-1,chatSeq=0,chatSearchInherited=false,selfUID='';
+let conversations=[],matches=[],category='all',selected=null,nextCursor='',loading=false,urls=[],searchID=0,openID=0,visibleCount=0,chatQuery='',chatMatches=[],chatIndex=-1,chatSeq=0,selfUID='';
 async function api(path){const r=await fetch(path);if(!r.ok)throw new Error('读取失败，请确认本地数据库可访问');return r}
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
 function clean(){for(const u of urls)URL.revokeObjectURL(u);urls=[];content.replaceChildren();visibleCount=0}
@@ -97,13 +97,7 @@ function conversationRow(c) {
   if (c.preview) body.append(el('div', 'conv-preview', c.preview));
   button.append(avatar, body);
   button.addEventListener('click', () => {
-    const q = search.value.trim();
-    if (c.id !== selected) open(c, q, true);
-    else if (q) {
-      chatSearchInherited = true;
-      chatSearchEl.value = q;
-      runChatSearch(q);
-    }
+    if (c.id !== selected) open(c);
   });
   button.addEventListener('contextmenu', event => {
     event.preventDefault();
@@ -175,9 +169,9 @@ function openLightbox(src){lightboxSeq++;showLightbox();lightbox.classList.remov
 async function openAssetLightbox(id,name){const seq=++lightboxSeq;showLightbox();lightbox.classList.add('loading');lightboxImg.removeAttribute('src');lightboxImg.alt=name||'图片';lightboxHint.textContent='图片加载中…';try{const r=await api('/api/asset?id='+encodeURIComponent(id)+'&full=1');const u=URL.createObjectURL(await r.blob());if(lightbox.hidden||seq!==lightboxSeq){URL.revokeObjectURL(u);return}if(lightboxObj)URL.revokeObjectURL(lightboxObj);lightboxObj=u;lightboxImg.src=u;lightbox.classList.remove('loading')}catch{lightboxHint.textContent='图片加载失败'}}
 async function loadAsset(id,image,target,thumbnail=image){try{const r=await api('/api/asset?id='+encodeURIComponent(id)+(thumbnail?'&thumb=1':''));const blob=await r.blob();if(!target.isConnected)return;const u=URL.createObjectURL(blob);urls.push(u);target.replaceChildren();if(image){const img=el('img');img.alt='聊天图片，点击放大预览';img.src=u;img.tabIndex=0;img.title='点击放大预览';img.addEventListener('click',()=>openAssetLightbox(id,target.dataset.name));img.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openAssetLightbox(id,target.dataset.name)}});target.append(img)}else{const a=el('a','asset',target.dataset.name||'下载附件');a.href=u;a.download=target.dataset.name||'附件';target.append(a);a.click()}}catch{target.textContent='附件暂不可用'}}
 function assetNode(a){const holder=el('span',a.image?'image-placeholder':'asset');holder.dataset.name=a.name;if(!a.available){holder.textContent='附件未缓存：'+a.name;return holder}if(a.image){holder.textContent='图片加载中…';holder.dataset.asset=a.id;observer.observe(holder)}else{const button=el('button','asset-link',a.name);button.type='button';button.addEventListener('click',()=>loadAsset(a.id,false,holder));holder.append(button)}return holder}
-const reactionIcons={OK:'👌',THUMBSUP:'👍',THUMBS_UP:'👍',THUMB:'👍',HEART:'❤️',LOVE:'❤️',LAUGH:'😂',SMILE:'😄',CRY:'😭',ANGRY:'😠',SURPRISE:'😮',FLOWER:'🌸',FIRE:'🔥',ROCKET:'🚀',COFFEE:'☕',666:'🎉'};
-function reactionIcon(name){return reactionIcons[name]||reactionIcons[String(name).toUpperCase()]||''}
-function reactionsNode(items){if(!items||!items.length)return null;const wrap=el('div','reactions');for(const r of items){const chip=el('span','reaction'),icon=reactionIcon(r.name),users=(r.users||[]).filter(Boolean);chip.append(el('span','reaction-icon',icon||r.name));if(users.length){chip.append(el('span','reaction-users',users.slice(0,3).join('、')+(users.length>3?' 等'+users.length+'人':'')));chip.title=users.join('、')}else{if(r.count>1)chip.append(el('span','reaction-count','×'+r.count));chip.title=r.name}wrap.append(chip)}return wrap}
+const reactionIcons={OK:'👌',THUMBSUP:'👍',THUMBS_UP:'👍',THUMB:'👍','+1':'👍',PLUS1:'👍',HEART:'❤️',LOVE:'❤️',LAUGH:'😂',SMILE:'😄',CRY:'😭',ANGRY:'😠',SURPRISE:'😮',FLOWER:'🌸',FIRE:'🔥',ROCKET:'🚀',COFFEE:'☕',CLAP:'👏',PRAY:'🙏',MUSCLE:'💪',PARTY:'🎉',CHECK:'✅',DONE:'✅',666:'🎉',100:'💯',傻笑:'😅',尴尬:'😅',擦汗:'😅',微笑:'🙂',开心:'😄',大笑:'😆',笑哭:'😂',破涕为笑:'😂',捂脸:'🤦',偷笑:'🤭',憨笑:'😁',坏笑:'😏',奸笑:'😏',得意:'😎',酷:'😎',害羞:'😊',脸红:'😳',汗:'😓',流汗:'😓',冷汗:'😰',无语:'😑',翻白眼:'🙄',白眼:'🙄',疑问:'❓',疑惑:'🤔',思考:'🤔',发呆:'😶',呆:'😶',惊讶:'😮',吃惊:'😲',惊恐:'😱',震惊:'😱',晕:'😵',石化:'🗿',裂开:'🤯',吐血:'🤮',呕吐:'🤮',叹气:'😮‍💨',委屈:'🥺',可怜:'🥺',难过:'😢',流泪:'😢',大哭:'😭',哭:'😭',生气:'😠',发怒:'😡',怒:'😡',抓狂:'😫',崩溃:'😫',困:'😴',睡觉:'😴',打哈欠:'🥱',闭嘴:'🤐',嘘:'🤫',调皮:'😜',吐舌:'😛',色:'😍',花痴:'😍',爱了:'😍',亲亲:'😘',飞吻:'😘',鬼脸:'🤪',狗头:'🐶',汪:'🐶',吃瓜:'🍉',摸鱼:'🐟',加油:'💪',努力:'💪',赞:'👍',点赞:'👍',棒:'👍',强:'👍',牛:'👍',真棒:'👍',太棒了:'👍',弱:'👎',踩:'👎',收到:'👌',好的:'👌',没问题:'👌',鼓掌:'👏',拍手:'👏',握手:'🤝',抱拳:'🙏',拜托:'🙏',谢谢:'🙏',感谢:'🙏',合十:'🙏',比心:'🫶',爱心:'❤️',红心:'❤️',心:'❤️',心碎:'💔',拥抱:'🤗',抱抱:'🤗',胜利:'✌️',耶:'✌️',拳头:'✊',挥手:'👋',再见:'👋',玫瑰:'🌹',花:'🌸',鲜花:'💐',凋谢:'🥀',干杯:'🍻',啤酒:'🍺',咖啡:'☕',茶:'🍵',蛋糕:'🎂',礼物:'🎁',庆祝:'🎉',礼花:'🎉',撒花:'🎉',烟花:'🎆',鞭炮:'🧨',红包:'🧧',发财:'💰',火:'🔥',火焰:'🔥',火箭:'🚀',闪电:'⚡',星星:'⭐',月亮:'🌙',太阳:'☀️',彩虹:'🌈',打call:'📣',满分:'💯',已完成:'✅',完成:'✅',对:'✅',错:'❌'};
+function reactionIcon(name){const k=String(name||'').trim().replace(/^\[|\]$/g,'');return reactionIcons[k]||reactionIcons[k.toUpperCase()]||''}
+function reactionsNode(items){if(!items||!items.length)return null;const wrap=el('div','reactions');for(const r of items){const chip=el('span','reaction'),icon=reactionIcon(r.name),users=(r.users||[]).filter(Boolean);chip.append(el('span','reaction-icon',icon||r.name));if(users.length){chip.append(el('span','reaction-users',users.slice(0,3).join('、')+(users.length>3?' 等'+users.length+'人':'')));chip.title=(icon?r.name+' · ':'')+users.join('、')}else{if(r.count>1)chip.append(el('span','reaction-count','×'+r.count));chip.title=r.name}wrap.append(chip)}return wrap}
 function avatarEl(text,id,cls,zoom){const av=el('div','avatar'+(cls?' '+cls:''),text);if(id){const img=el('img','avatar-img');img.alt='';img.loading='lazy';img.src='/api/avatar?id='+encodeURIComponent(id);img.addEventListener('error',()=>img.remove());if(zoom){av.classList.add('zoomable');img.title='点击预览头像';img.addEventListener('click',()=>openLightbox(img.src))}av.append(img)}return av}
 function avatarNode(m){return avatarEl(avatarText(m.sender,false),m.sender_id,null,true)}
 function calendarCardParts(message) {
@@ -389,22 +383,343 @@ function applyHighlights(){clearHighlights();const q=chatQuery;if(!q)return;cons
 function updateChatNav(){const n=chatMatches.length;chatNavEl.hidden=n<2;if(n<2)return;chatCountEl.textContent=(chatIndex+1)+'/'+n}
 function markActiveMatch(node){for(const a of content.querySelectorAll('.active-match'))a.classList.remove('active-match');if(node){node.classList.add('active-match');return node}return null}
 async function loadAround(key){const id=selected;const page=await(await api('/api/messages?id='+encodeURIComponent(id)+'&limit=50&around='+encodeURIComponent(key))).json();if(id!==selected)return;if(page.self_uid)selfUID=page.self_uid;clean();content.append(pageNodes(page.messages));nextCursor=page.next;visibleCount=page.messages.length;summary.textContent=`已加载 ${visibleCount} 条${nextCursor?' · 向上滚动加载更多':' · 已到最早消息'}`}
-async function jumpToMessage(key){if(!selected||!key)return;let node=content.querySelector('[data-key="'+CSS.escape(key)+'"]');if(!node){try{await loadAround(key);node=content.querySelector('[data-key="'+CSS.escape(key)+'"]')}catch{summary.textContent='原消息未在本地记录中找到';return}}if(!node){summary.textContent='原消息未在本地记录中找到';return}const top=content.scrollTop+node.getBoundingClientRect().top-content.getBoundingClientRect().top-content.clientHeight/2+node.offsetHeight/2;content.scrollTo({top:Math.max(0,top),behavior:'smooth'});node.classList.remove('quote-target');void node.offsetWidth;node.classList.add('quote-target');clearTimeout(jumpToMessage.t);jumpToMessage.t=setTimeout(()=>node.classList.remove('quote-target'),2200)}
+function flashKeywordInNode(node, query) {
+  const q = String(query || '').trim();
+  if (!node || !q) return;
+  for (const m of node.querySelectorAll('mark.hl-flash')) m.replaceWith(document.createTextNode(m.textContent));
+  const lower = q.toLowerCase();
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = n.parentElement;
+      if (!p || p.closest('mark,script,style,textarea,.avatar,.date-divider')) return NodeFilter.FILTER_REJECT;
+      return n.nodeValue.toLowerCase().includes(lower) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    }
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const n of nodes) {
+    const text = n.nodeValue, low = text.toLowerCase(), parts = [];
+    let i = 0;
+    while (true) {
+      const j = low.indexOf(lower, i);
+      if (j < 0) { parts.push(document.createTextNode(text.slice(i))); break; }
+      if (j > i) parts.push(document.createTextNode(text.slice(i, j)));
+      parts.push(el('mark', 'hl-flash', text.slice(j, j + q.length)));
+      i = j + q.length;
+    }
+    n.replaceWith(...parts);
+  }
+}
+async function jumpToMessage(key, flashQuery = '', instant = false) {
+  if (!selected || !key) return;
+  let node = content.querySelector('[data-key="' + CSS.escape(key) + '"]');
+  if (!node) {
+    try {
+      await loadAround(key);
+      node = content.querySelector('[data-key="' + CSS.escape(key) + '"]');
+    } catch {
+      summary.textContent = '原消息未在本地记录中找到';
+      return;
+    }
+  }
+  if (!node) { summary.textContent = '原消息未在本地记录中找到'; return; }
+  const scrollCenter = behavior => {
+    const top = content.scrollTop + node.getBoundingClientRect().top - content.getBoundingClientRect().top - content.clientHeight / 2 + node.offsetHeight / 2;
+    content.scrollTo({ top: Math.max(0, top), behavior });
+  };
+  scrollCenter(instant ? 'instant' : 'smooth');
+  if (instant) requestAnimationFrame(() => { if (node.isConnected) scrollCenter('instant'); });
+  node.classList.remove('quote-target');
+  void node.offsetWidth;
+  node.classList.add('quote-target');
+  if (flashQuery) flashKeywordInNode(node, flashQuery);
+  clearTimeout(jumpToMessage.t);
+  jumpToMessage.t = setTimeout(() => node.classList.remove('quote-target'), 2200);
+}
 async function showChatMatch(i){const n=chatMatches.length;if(!n)return;chatIndex=(i%n+n)%n;const key=chatMatches[chatIndex].key;let node=content.querySelector('[data-key="'+CSS.escape(key)+'"]');if(!node){await loadAround(key);node=content.querySelector('[data-key="'+CSS.escape(key)+'"]')}updateChatNav();applyHighlights();const active=markActiveMatch(node);if(active){const top=content.scrollTop+active.getBoundingClientRect().top-content.getBoundingClientRect().top-content.clientHeight/2;content.scrollTo({top:Math.max(0,top),behavior:'smooth'})}}
 async function runChatSearch(q){q=(q||'').trim();chatQuery=q;const seq=++chatSeq;if(!selected||!q){chatMatches=[];chatIndex=-1;updateChatNav();applyHighlights();return false}try{const r=await(await api('/api/search?id='+encodeURIComponent(selected)+'&q='+encodeURIComponent(q))).json();if(seq!==chatSeq)return false;chatMatches=r.matches||[];if(!chatMatches.length){chatIndex=-1;updateChatNav();applyHighlights();flashNoMatch();return false}await showChatMatch(chatMatches.length-1);return true}catch(e){if(seq===chatSeq){chatMatches=[];chatIndex=-1;updateChatNav();applyHighlights();flashNoMatch()}return false}}
 function flashNoMatch(){chatSearchEl.classList.add('no-match');clearTimeout(flashNoMatch.t);flashNoMatch.t=setTimeout(()=>chatSearchEl.classList.remove('no-match'),900)}
 async function loadPage(initial=false){if(!selected||loading||(!initial&&!nextCursor))return;const id=selected,version=openID;loading=true;const priorHeight=content.scrollHeight,priorTop=content.scrollTop;try{const params=new URLSearchParams({id,limit:'50'});if(!initial)params.set('before',nextCursor);const page=await(await api('/api/messages?'+params)).json();if(version!==openID)return;if(page.self_uid)selfUID=page.self_uid;nextCursor=page.next;if(initial)clean();const fragment=pageNodes(page.messages);if(initial)content.append(fragment);else content.prepend(fragment);visibleCount+=page.messages.length;if(!visibleCount){showEmpty('这个会话暂无可显示的消息')}summary.textContent=`已加载 ${visibleCount} 条${nextCursor?' · 向上滚动加载更多':' · 已到最早消息'}`;if(initial)content.scrollTop=content.scrollHeight;else content.scrollTop=content.scrollHeight-priorHeight+priorTop;applyHighlights()}catch(e){if(version===openID)summary.textContent='加载失败：'+e.message}finally{if(version===openID)loading=false}}
-async function open(c,query='',inherited=false){selected=c.id;openID++;loading=false;nextCursor='';chatQuery='';chatMatches=[];chatIndex=-1;chatSeq++;chatSearchInherited=!!query&&inherited;chatSearchEl.value=query;updateChatNav();renderList(matches);title.textContent=c.name;showEmpty('正在读取聊天记录…');if(query){if(!await runChatSearch(query)&&selected===c.id)await loadPage(true)}else{applyHighlights();await loadPage(true)}}
+async function open(c,query='',targetKey='',flashQuery=''){selected=c.id;openID++;loading=false;nextCursor='';chatQuery='';chatMatches=[];chatIndex=-1;chatSeq++;chatSearchEl.value=query;updateChatNav();renderList(matches);title.textContent=c.name;showEmpty('正在读取聊天记录…');if(targetKey){applyHighlights();try{await loadAround(targetKey);if(selected===c.id)await jumpToMessage(targetKey,flashQuery,true)}catch{if(selected===c.id)await loadPage(true)}}else if(query){if(!await runChatSearch(query)&&selected===c.id)await loadPage(true)}else{applyHighlights();await loadPage(true)}}
 content.addEventListener('scroll',()=>{if(content.scrollTop<120&&nextCursor&&!loading)loadPage()});
-async function refresh(){const seq=++searchID;try{const q=search.value.trim();const result=await(await api('/api/conversations?q='+encodeURIComponent(q))).json();if(seq!==searchID)return;conversations=result;renderList(result);if(selected){const c=result.find(x=>x.id===selected);if(c){await open(c,chatSearchInherited?'':chatQuery);return}}if(!selected){title.textContent='选择一个会话';showEmpty('从左侧选择一个会话');summary.textContent='选择会话以开始浏览'}}catch(e){showEmpty(e.message)}}
+async function refresh(){const seq=++searchID;try{const q=search.value.trim();const result=await(await api('/api/conversations?q='+encodeURIComponent(q))).json();if(seq!==searchID)return;conversations=result;renderList(result);if(selected){const c=result.find(x=>x.id===selected);if(c){await open(c,chatQuery);return}}if(!selected){title.textContent='选择一个会话';showEmpty('从左侧选择一个会话');summary.textContent='选择会话以开始浏览'}}catch(e){showEmpty(e.message)}}
 let debounce;search.addEventListener('input',()=>{clearTimeout(debounce);debounce=setTimeout(async()=>{const seq=++searchID;try{const result=await(await api('/api/conversations?q='+encodeURIComponent(search.value.trim()))).json();if(seq===searchID)renderList(result)}catch(e){summary.textContent=e.message}},250)});
 $('#search-clear').addEventListener('click',()=>{search.value='';search.dispatchEvent(new Event('input'));search.focus()});
 function isTypingTarget(t){return !!t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable)}
 function selectFilter(kind){category=kind;document.querySelectorAll('.filter').forEach(tab=>{const active=tab.dataset.kind===kind;tab.classList.toggle('active',active);tab.setAttribute('aria-pressed',String(active))});renderList(matches)}
 document.querySelectorAll('.filter').forEach(button=>button.addEventListener('click',()=>selectFilter(button.dataset.kind)));
-document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||isTypingTarget(e.target))return;if(e.key==='/'){e.preventDefault();search.focus();return}if(e.key==='1'||e.key==='2'||e.key==='3'){e.preventDefault();selectFilter(['all','群聊','单聊'][Number(e.key)-1]);return}if(chatMatches.length>1&&(e.key==='p'||e.key==='P'||e.key==='n'||e.key==='N')){e.preventDefault();showChatMatch(chatIndex+(e.key==='n'||e.key==='N'?1:-1));return}if(e.key===','){e.preventDefault();document.getElementById('admin-btn').click()}});
-chatSearchEl.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();chatSearchInherited=false;runChatSearch(chatSearchEl.value);chatSearchEl.blur()}else if(e.key==='Escape'){e.preventDefault();chatSearchInherited=false;chatSearchEl.value='';runChatSearch('')}});
-$('#chat-search-clear').addEventListener('click',()=>{chatSearchInherited=false;chatSearchEl.value='';runChatSearch('');chatSearchEl.focus()});
+function appendHighlighted(target, text, query) {
+  const src = String(text || '');
+  const q = String(query || '').trim();
+  if (!q) { target.append(document.createTextNode(src)); return; }
+  const low = src.toLowerCase(), lq = q.toLowerCase();
+  let i = 0;
+  while (true) {
+    const j = low.indexOf(lq, i);
+    if (j < 0) { target.append(document.createTextNode(src.slice(i))); break; }
+    if (j > i) target.append(document.createTextNode(src.slice(i, j)));
+    target.append(el('mark', 'hl', src.slice(j, j + q.length)));
+    i = j + q.length;
+  }
+}
+let gsDialog = null, gsInput = null, gsResults = null, gsDetail = null, gsDetailTitle = null, gsDetailList = null, gsClear = null, gsSeq = 0, gsDetailSeq = 0, gsTimer = 0, gsActiveIdx = -1, gsQuery = '';
+function closeGlobalSearch() {
+  if (gsDialog && gsDialog.open) gsDialog.close();
+}
+function closeGlobalSearchDetail() {
+  gsDetailSeq++;
+  if (gsDialog) gsDialog.classList.remove('expanded');
+  if (gsDetail) gsDetail.hidden = true;
+  if (gsResults) {
+    for (const n of gsResults.querySelectorAll('.gs-item.selected')) n.classList.remove('selected');
+  }
+}
+function ensureAdminClosed() {
+  const adminEl = $('#admin');
+  if (adminEl && !adminEl.hidden) {
+    const btn = $('#admin-btn');
+    if (btn) btn.click();
+  }
+}
+function resolveConvObj(id, name, kind, avatarID) {
+  const existing = conversations.find(x => x.id === id) || matches.find(x => x.id === id);
+  return existing || { id, name, kind, avatar_id: avatarID || '', count: 0 };
+}
+function setGlobalSearchActive(idx) {
+  if (!gsResults) return;
+  const items = gsResults.querySelectorAll('.gs-item');
+  if (!items.length) { gsActiveIdx = -1; return; }
+  gsActiveIdx = (idx % items.length + items.length) % items.length;
+  items.forEach((n, i) => {
+    const on = i === gsActiveIdx;
+    n.classList.toggle('active', on);
+    if (on) n.scrollIntoView({ block: 'nearest' });
+  });
+}
+function renderGlobalSearchEmpty(text) {
+  gsActiveIdx = -1;
+  closeGlobalSearchDetail();
+  gsResults.replaceChildren(el('div', 'gs-empty', text));
+}
+async function openGlobalSearchDetail(group, itemEl) {
+  const seq = ++gsDetailSeq;
+  const q = gsQuery;
+  for (const n of gsResults.querySelectorAll('.gs-item.selected')) n.classList.remove('selected');
+  if (itemEl) itemEl.classList.add('selected');
+  gsDialog.classList.add('expanded');
+  gsDetail.hidden = false;
+  gsDetailTitle.textContent = `消息详情 · ${group.conversation_name}（${group.match_count} 条）`;
+  gsDetailList.replaceChildren(el('div', 'gs-empty', '正在加载匹配消息…'));
+  try {
+    const data = await (await api('/api/global-search/messages?id=' + encodeURIComponent(group.conversation_id) + '&q=' + encodeURIComponent(q) + '&limit=100')).json();
+    if (seq !== gsDetailSeq) return;
+    const msgs = data.messages || [];
+    if (!msgs.length) {
+      gsDetailList.replaceChildren(el('div', 'gs-empty', '未找到匹配消息'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    const conv = resolveConvObj(group.conversation_id, group.conversation_name, group.conversation_kind, group.avatar_id);
+    for (const m of msgs) {
+      const row = el('button', 'gs-detail-item');
+      row.type = 'button';
+      const av = avatarEl(avatarText(m.sender, false), m.sender_id, 'sender-color-' + senderColor(m.sender));
+      const body = el('div', 'gs-body');
+      const head = el('div', 'gs-head');
+      const senderEl = el('span', 'gs-title');
+      appendHighlighted(senderEl, m.sender, q);
+      const timeEl = el('span', 'gs-time', convTime(m.timestamp));
+      timeEl.title = fullTime(m.timestamp);
+      head.append(senderEl, timeEl);
+      const snippet = el('div', 'gs-detail-snippet');
+      appendHighlighted(snippet, m.snippet, q);
+      body.append(head, snippet);
+      row.append(av, body);
+      row.addEventListener('click', () => {
+        closeGlobalSearch();
+        ensureAdminClosed();
+        open(conv, '', m.key, q);
+      });
+      frag.append(row);
+    }
+    gsDetailList.replaceChildren(frag);
+  } catch (err) {
+    if (seq === gsDetailSeq) gsDetailList.replaceChildren(el('div', 'gs-empty', '加载失败：' + (err.message || err)));
+  }
+}
+async function runGlobalSearch(raw) {
+  const q = (raw || '').trim();
+  gsQuery = q;
+  const seq = ++gsSeq;
+  closeGlobalSearchDetail();
+  if (!q) {
+    renderGlobalSearchEmpty('输入关键词搜索全库群组、人名或聊天记录');
+    return;
+  }
+  renderGlobalSearchEmpty('正在搜索…');
+  try {
+    const data = await (await api('/api/global-search?q=' + encodeURIComponent(q) + '&limit=50')).json();
+    if (seq !== gsSeq) return;
+    const convs = data.conversations || [];
+    const groups = data.groups || [];
+    if (!convs.length && !groups.length) {
+      renderGlobalSearchEmpty('没有找到匹配“' + q + '”的会话或聊天记录');
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    if (convs.length) {
+      frag.append(el('div', 'gs-section', `会话 · ${convs.length}`));
+      for (const c of convs) {
+        const item = el('button', 'gs-item');
+        item.type = 'button';
+        const av = avatarEl(avatarText(c.name, c.kind === '群聊'), c.avatar_id, 'sender-color-' + senderColor(c.name));
+        const body = el('div', 'gs-body');
+        const head = el('div', 'gs-head');
+        const nameEl = el('span', 'gs-title');
+        appendHighlighted(nameEl, c.name, q);
+        head.append(nameEl, el('span', 'gs-badge', c.kind === '群聊' ? '群聊' : '单聊'), el('span', 'gs-time', convTime(c.latest)));
+        body.append(head, el('div', 'gs-sub', `${c.count} 条消息` + (c.preview ? ' · ' + c.preview : '')));
+        item.append(av, body);
+        item.addEventListener('click', () => {
+          closeGlobalSearch();
+          ensureAdminClosed();
+          open(c);
+        });
+        frag.append(item);
+      }
+    }
+    if (groups.length) {
+      frag.append(el('div', 'gs-section', `聊天记录 · ${groups.length} 个会话`));
+      for (const g of groups) {
+        const item = el('button', 'gs-item');
+        item.type = 'button';
+        const av = avatarEl(avatarText(g.conversation_name, g.conversation_kind === '群聊'), g.avatar_id, 'sender-color-' + senderColor(g.conversation_name));
+        const body = el('div', 'gs-body');
+        const head = el('div', 'gs-head');
+        head.append(
+          el('span', 'gs-title', g.conversation_name),
+          el('span', 'gs-badge', g.conversation_kind === '群聊' ? '群聊' : '单聊'),
+          el('span', 'gs-time', convTime(g.latest_timestamp))
+        );
+        const sub = el('div', 'gs-sub');
+        if (g.match_count === 1 && g.first_key) {
+          if (g.first_sender) {
+            const s = el('strong', 'gs-sender');
+            appendHighlighted(s, g.first_sender, q);
+            sub.append(s, document.createTextNode('：'));
+          }
+          appendHighlighted(sub, g.first_snippet || '1 条相关聊天记录', q);
+        } else {
+          sub.textContent = `${g.match_count} 条相关聊天记录`;
+        }
+        body.append(head, sub);
+        item.append(av, body);
+        if (g.match_count > 1) {
+          const arrow = el('span', 'gs-chevron', '›');
+          arrow.setAttribute('aria-hidden', 'true');
+          item.append(arrow);
+        }
+        item.addEventListener('click', () => {
+          if (g.match_count === 1 && g.first_key) {
+            closeGlobalSearch();
+            ensureAdminClosed();
+            const conv = resolveConvObj(g.conversation_id, g.conversation_name, g.conversation_kind, g.avatar_id);
+            open(conv, '', g.first_key, q);
+          } else {
+            openGlobalSearchDetail(g, item);
+          }
+        });
+        frag.append(item);
+      }
+    }
+    gsResults.replaceChildren(frag);
+    setGlobalSearchActive(0);
+  } catch (err) {
+    if (seq === gsSeq) renderGlobalSearchEmpty('搜索失败：' + (err.message || err));
+  }
+}
+function openGlobalSearch() {
+  if (!gsDialog) {
+    gsDialog = el('dialog', 'global-search-dialog');
+    gsDialog.setAttribute('aria-label', '全局搜索');
+    const bar = el('div', 'gs-bar');
+    bar.append(el('span', 'gs-icon', '⌕'));
+    gsInput = el('input', 'gs-input');
+    gsInput.type = 'search';
+    gsInput.placeholder = '全局搜索群组、人名或聊天记录…';
+    gsInput.setAttribute('aria-label', '全局搜索群组、人名或聊天记录');
+    gsClear = el('button', 'gs-clear', '×');
+    gsClear.type = 'button';
+    gsClear.title = '清除搜索';
+    gsClear.setAttribute('aria-label', '清除搜索');
+    gsClear.addEventListener('click', () => {
+      gsInput.value = '';
+      clearTimeout(gsTimer);
+      runGlobalSearch('');
+      gsInput.focus();
+    });
+    const esc = el('kbd', 'gs-esc', 'Esc');
+    bar.append(gsInput, gsClear, esc);
+
+    const main = el('div', 'gs-main');
+    gsResults = el('div', 'gs-results');
+    gsDetail = el('div', 'gs-detail');
+    gsDetail.hidden = true;
+    const detailHead = el('div', 'gs-detail-head');
+    gsDetailTitle = el('span', 'gs-detail-title', '消息详情');
+    const detailClose = el('button', 'gs-detail-close', '×');
+    detailClose.type = 'button';
+    detailClose.title = '收起详情';
+    detailClose.setAttribute('aria-label', '收起详情');
+    detailClose.addEventListener('click', closeGlobalSearchDetail);
+    detailHead.append(gsDetailTitle, detailClose);
+    gsDetailList = el('div', 'gs-detail-list');
+    gsDetail.append(detailHead, gsDetailList);
+    main.append(gsResults, gsDetail);
+
+    const foot = el('div', 'gs-footer');
+    foot.append(el('span', '', '↑↓ 选择 · Enter 展开/跳转 · Esc 关闭'));
+    gsDialog.append(bar, main, foot);
+    gsInput.addEventListener('input', () => {
+      clearTimeout(gsTimer);
+      gsTimer = setTimeout(() => runGlobalSearch(gsInput.value), 180);
+    });
+    gsDialog.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeGlobalSearch();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setGlobalSearchActive(gsActiveIdx + 1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setGlobalSearchActive(gsActiveIdx - 1);
+      } else if (e.key === 'Enter') {
+        if (document.activeElement && document.activeElement.classList.contains('gs-detail-item')) return;
+        const items = gsResults.querySelectorAll('.gs-item');
+        if (items.length) {
+          e.preventDefault();
+          const target = items[gsActiveIdx >= 0 ? gsActiveIdx : 0];
+          if (target) target.click();
+        }
+      }
+    });
+    gsDialog.addEventListener('click', e => {
+      if (e.target === gsDialog) closeGlobalSearch();
+    });
+    document.body.append(gsDialog);
+  }
+  if (!gsDialog.open) {
+    gsDialog.showModal();
+    if (!gsInput.value.trim()) renderGlobalSearchEmpty('输入关键词搜索全库群组、人名或聊天记录');
+  }
+  gsInput.focus();
+  gsInput.select();
+}
+document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||isTypingTarget(e.target))return;if(e.key==='/'){if(lightbox&&!lightbox.hidden)return;e.preventDefault();openGlobalSearch();return}if(!$('#admin').hidden)return;if(e.key==='1'||e.key==='2'||e.key==='3'){e.preventDefault();selectFilter(['all','群聊','单聊'][Number(e.key)-1]);return}if(chatMatches.length>1&&(e.key==='p'||e.key==='P'||e.key==='n'||e.key==='N')){e.preventDefault();showChatMatch(chatIndex+(e.key==='n'||e.key==='N'?1:-1));return}if(e.key===','){e.preventDefault();document.getElementById('admin-btn').click()}});
+chatSearchEl.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runChatSearch(chatSearchEl.value);chatSearchEl.blur()}else if(e.key==='Escape'){e.preventDefault();chatSearchEl.value='';runChatSearch('')}});
+$('#chat-search-clear').addEventListener('click',()=>{chatSearchEl.value='';runChatSearch('');chatSearchEl.focus()});
 chatPrevEl.addEventListener('click',()=>showChatMatch(chatIndex-1));
 chatNextEl.addEventListener('click',()=>showChatMatch(chatIndex+1));
 refresh();

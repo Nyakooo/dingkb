@@ -274,15 +274,27 @@ func TestSearchMessagesAndWildcards(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	for _, q := range []string{"进度", "今天进", "100%", "项目"} {
-		got, e := sqlConversations(db, "", q)
-		if e != nil || len(got) != 1 {
-			t.Fatalf("搜索失败 %q %v", q, e)
+	// 左侧会话搜索仅匹配会话名（群组/人名），不匹配消息正文
+	if got, e := sqlConversations(db, "", "项目"); e != nil || len(got) != 1 {
+		t.Fatalf("按会话名搜索失败: %+v %v", got, e)
+	}
+	for _, q := range []string{"进度", "100%", "不存在"} {
+		if got, e := sqlConversations(db, "", q); e != nil || len(got) != 0 {
+			t.Fatalf("左侧会话搜索不应匹配正文 %q: %+v %v", q, got, e)
 		}
 	}
-	got, e := sqlConversations(db, "", "不存在")
-	if e != nil || len(got) != 0 {
-		t.Fatal("不应匹配", e)
+	// 全局搜索按会话聚合匹配消息正文（含通配符转义），单条匹配携带 FirstKey 以便直达跳转
+	for _, q := range []string{"进度", "今天进", "100%"} {
+		res, e := sqlGlobalSearch(db, "", q, 20)
+		if e != nil || len(res.Groups) != 1 || res.Groups[0].ConversationID != "c" || res.Groups[0].MatchCount != 1 || res.Groups[0].FirstKey != "1" {
+			t.Fatalf("全局搜索正文失败 %q: %+v %v", q, res, e)
+		}
+	}
+	if res, e := sqlGlobalSearch(db, "", "项目", 20); e != nil || len(res.Conversations) != 1 || res.Conversations[0].ID != "c" {
+		t.Fatalf("全局搜索会话名失败: %+v %v", res, e)
+	}
+	if res, e := sqlGlobalSearch(db, "", "不存在", 20); e != nil || len(res.Conversations) != 0 || len(res.Groups) != 0 {
+		t.Fatalf("不应匹配: %+v %v", res, e)
 	}
 }
 func TestSQLMessageSearchAndAround(t *testing.T) {
@@ -309,6 +321,14 @@ func TestSQLMessageSearchAndAround(t *testing.T) {
 	}
 	if page.Next == "" {
 		t.Fatal("定位消息后应能继续向上加载")
+	}
+	// limit >= 4 时 around 应同时返回定位消息上下两侧上下文，保证页面能居中滚动
+	aroundPage, e := sqlMessages(db, "c", "", "m3", 5)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(aroundPage.Messages) != 5 || aroundPage.Messages[0].Key != "m5" || aroundPage.Messages[2].Key != "m3" || aroundPage.Messages[4].Key != "m1" {
+		t.Fatalf("around 上下文窗口错误: %+v", aroundPage.Messages)
 	}
 	got, e := sqlSearchMessages(db, "c", "进度", 10)
 	if e != nil {
@@ -354,13 +374,13 @@ func TestSearchByGroupAndSenderName(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	// 搜人名：优先返回会话名匹配（dm1），其次发过言的群（grp1），最后正文提及（dm2）
+	// 左侧会话搜索只按人名/群名匹配：搜“张三”只返回单聊会话 dm1，不带出群聊发言或正文提及
 	got, e := sqlConversations(db, "", "张三")
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(got) != 3 || got[0].ID != "dm1" || got[1].ID != "grp1" || got[2].ID != "dm2" {
-		t.Fatalf("按人名搜索顺序或结果异常: %+v", got)
+	if len(got) != 1 || got[0].ID != "dm1" {
+		t.Fatalf("按人名搜索会话结果异常: %+v", got)
 	}
 	// 搜群名
 	got, e = sqlConversations(db, "", "示例项目")
@@ -370,9 +390,42 @@ func TestSearchByGroupAndSenderName(t *testing.T) {
 	if len(got) != 1 || got[0].ID != "grp1" {
 		t.Fatalf("按群名搜索异常: %+v", got)
 	}
+	// 全局搜索：同时匹配会话名（dm1）与按会话分组的聊天记录；并验证多条匹配的会话详情接口
+	if _, e = db.Exec(`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES(?,?,?,?,?)`, "k2b", "grp1", "张三(小张)", 250, "第二条群聊发言"); e != nil {
+		t.Fatal(e)
+	}
+	globalRes, e := sqlGlobalSearch(db, "", "张三", 20)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(globalRes.Conversations) != 1 || globalRes.Conversations[0].ID != "dm1" {
+		t.Fatalf("全局搜索会话结果异常: %+v", globalRes.Conversations)
+	}
+	if len(globalRes.Groups) != 3 {
+		t.Fatalf("全局搜索按会话分组数异常: %+v", globalRes.Groups)
+	}
+	var grpMatch, dmMatch globalSearchGroup
+	for _, g := range globalRes.Groups {
+		if g.ConversationID == "grp1" {
+			grpMatch = g
+		}
+		if g.ConversationID == "dm1" {
+			dmMatch = g
+		}
+	}
+	if dmMatch.MatchCount != 1 || dmMatch.FirstKey != "k1" {
+		t.Fatalf("单条匹配应返回 FirstKey=k1: %+v", dmMatch)
+	}
+	if grpMatch.MatchCount != 2 {
+		t.Fatalf("grp1 应聚合为 2 条匹配: %+v", grpMatch)
+	}
+	detailMsgs, e := sqlGlobalSearchConversationMessages(db, "grp1", "张三", 20)
+	if e != nil || len(detailMsgs) != 2 || detailMsgs[0].Key != "k2b" || detailMsgs[1].Key != "k2" {
+		t.Fatalf("多条匹配展开详情异常: %+v %v", detailMsgs, e)
+	}
 	// 会话内按发送人搜索
 	matches, e := sqlSearchMessages(db, "grp1", "张三", 10)
-	if e != nil || len(matches) != 1 || matches[0].Key != "k2" {
+	if e != nil || len(matches) != 2 || matches[0].Key != "k2" || matches[1].Key != "k2b" {
 		t.Fatalf("会话内按发送人搜索失败: %+v %v", matches, e)
 	}
 	// 传入当前登录账号 UID 时，搜索自己名字不应把无关单聊带出来

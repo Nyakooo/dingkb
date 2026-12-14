@@ -43,56 +43,79 @@ type searchMatch struct {
 	Key       string `json:"key"`
 	Timestamp int64  `json:"timestamp"`
 }
+type globalSearchGroup struct {
+	ConversationID   string `json:"conversation_id"`
+	ConversationName string `json:"conversation_name"`
+	ConversationKind string `json:"conversation_kind"`
+	AvatarID         string `json:"avatar_id,omitempty"`
+	MatchCount       int    `json:"match_count"`
+	LatestTimestamp  int64  `json:"latest_timestamp"`
+	FirstKey         string `json:"first_key,omitempty"`
+	FirstSender      string `json:"first_sender,omitempty"`
+	FirstSnippet     string `json:"first_snippet,omitempty"`
+}
+type globalSearchMessage struct {
+	Key       string `json:"key"`
+	Sender    string `json:"sender"`
+	SenderID  string `json:"sender_id,omitempty"`
+	Timestamp int64  `json:"timestamp"`
+	Snippet   string `json:"snippet"`
+}
+type globalSearchResult struct {
+	Conversations []webConversation   `json:"conversations"`
+	Groups        []globalSearchGroup `json:"groups"`
+}
 type messagePage struct {
 	Messages []storedMessage `json:"messages"`
 	Next     string          `json:"next"`
 	SelfUID  string          `json:"self_uid,omitempty"`
 }
 
+func loadAvatarKeys(db *sql.DB) map[string]bool {
+	keys := map[string]bool{}
+	if arows, err := db.Query(`SELECT uid FROM avatars`); err == nil {
+		for arows.Next() {
+			var k string
+			if arows.Scan(&k) == nil {
+				keys[k] = true
+			}
+		}
+		arows.Close()
+	}
+	return keys
+}
+
+func conversationAvatarID(kind, id, uid string, keys map[string]bool) string {
+	key := ""
+	if kind == "群聊" {
+		key = "g:" + id
+	} else if parts := strings.Split(id, ":"); len(parts) == 2 {
+		switch {
+		case parts[0] == uid:
+			key = parts[1]
+		case parts[1] == uid:
+			key = parts[0]
+		default:
+			key = parts[0]
+		}
+	}
+	if keys[key] {
+		return key
+	}
+	return ""
+}
+
 func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	q = strings.TrimSpace(q)
-	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
 	baseSelect := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1)`
 	query := baseSelect + ` ORDER BY c.latest DESC,c.id`
 	var args []any
 	if q != "" {
-		senderCond := `m.sender LIKE ? ESCAPE '\'`
-		if uid != "" {
-			senderCond = `(m.sender LIKE ? ESCAPE '\' AND (c.kind='群聊' OR m.sender_id<>?))`
-		}
-		rankExpr := `CASE WHEN c.name LIKE ? ESCAPE '\' THEN 0 WHEN EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) THEN 1 ELSE 2 END`
-		if utf8.RuneCountInString(q) >= 3 {
-			ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-			query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) OR c.id IN (SELECT m.conversation_id FROM messages m JOIN messages_fts f ON f.rowid=m.rowid WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
-			if uid != "" {
-				args = []any{pattern, pattern, uid, ftsTerm, pattern, pattern, pattern, uid}
-			} else {
-				args = []any{pattern, pattern, ftsTerm, pattern, pattern, pattern}
-			}
-		} else {
-			query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND (` + senderCond + ` OR m.body LIKE ? ESCAPE '\')) ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
-			if uid != "" {
-				args = []any{pattern, pattern, uid, pattern, pattern, pattern, uid}
-			} else {
-				args = []any{pattern, pattern, pattern, pattern, pattern}
-			}
-		}
+		pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' ORDER BY c.latest DESC,c.id`
+		args = []any{pattern}
 	}
 	rows, e := db.Query(query, args...)
-	if e != nil && utf8.RuneCountInString(q) >= 3 {
-		// 特殊字符可能导致 FTS 语法错误，回退到 LIKE。
-		senderCond := `m.sender LIKE ? ESCAPE '\'`
-		if uid != "" {
-			senderCond = `(m.sender LIKE ? ESCAPE '\' AND (c.kind='群聊' OR m.sender_id<>?))`
-		}
-		rankExpr := `CASE WHEN c.name LIKE ? ESCAPE '\' THEN 0 WHEN EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND ` + senderCond + `) THEN 1 ELSE 2 END`
-		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND (` + senderCond + ` OR m.body LIKE ? ESCAPE '\')) ORDER BY ` + rankExpr + `,c.latest DESC,c.id`
-		if uid != "" {
-			rows, e = db.Query(query, pattern, pattern, uid, pattern, pattern, pattern, uid)
-		} else {
-			rows, e = db.Query(query, pattern, pattern, pattern, pattern, pattern)
-		}
-	}
 	if e != nil {
 		return nil, e
 	}
@@ -123,35 +146,155 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
-	keys := map[string]bool{}
-	if arows, err := db.Query(`SELECT uid FROM avatars`); err == nil {
-		for arows.Next() {
-			var k string
-			if arows.Scan(&k) == nil {
-				keys[k] = true
-			}
-		}
-		arows.Close()
-	}
+	keys := loadAvatarKeys(db)
 	for i := range out {
-		key := ""
-		if out[i].Kind == "群聊" {
-			key = "g:" + out[i].ID
-		} else if parts := strings.Split(out[i].ID, ":"); len(parts) == 2 {
-			switch {
-			case parts[0] == uid:
-				key = parts[1]
-			case parts[1] == uid:
-				key = parts[0]
-			default:
-				key = parts[0]
-			}
+		out[i].AvatarID = conversationAvatarID(out[i].Kind, out[i].ID, uid, keys)
+	}
+	return out, nil
+}
+
+func snippetAround(body, q string) string {
+	clean := previewBody(body)
+	if clean == "" {
+		clean = strings.TrimSpace(body)
+	}
+	clean = strings.Join(strings.Fields(clean), " ")
+	runes := []rune(clean)
+	const maxRunes = 80
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	lowerClean := strings.ToLower(clean)
+	lowerQ := strings.ToLower(strings.TrimSpace(q))
+	idx := -1
+	if lowerQ != "" {
+		if byteIdx := strings.Index(lowerClean, lowerQ); byteIdx >= 0 {
+			idx = utf8.RuneCountInString(lowerClean[:byteIdx])
 		}
-		if keys[key] {
-			out[i].AvatarID = key
+	}
+	if idx < 0 || idx < 24 {
+		return string(runes[:maxRunes]) + "…"
+	}
+	start := idx - 20
+	end := start + maxRunes
+	if end > len(runes) {
+		end = len(runes)
+		start = max(0, end-maxRunes)
+	}
+	prefix := ""
+	if start > 0 {
+		prefix = "…"
+	}
+	suffix := ""
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + string(runes[start:end]) + suffix
+}
+
+func sqlGlobalSearch(db *sql.DB, uid, q string, limit int) (globalSearchResult, error) {
+	out := globalSearchResult{
+		Conversations: []webConversation{},
+		Groups:        []globalSearchGroup{},
+	}
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return out, nil
+	}
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	convs, err := sqlConversations(db, uid, q)
+	if err != nil {
+		return out, err
+	}
+	if len(convs) > 12 {
+		convs = convs[:12]
+	}
+	out.Conversations = convs
+
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	likeSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR m.sender LIKE ? ESCAPE '\' GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+	var rows *sql.Rows
+	if utf8.RuneCountInString(q) >= 3 {
+		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		ftsSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.sender LIKE ? ESCAPE '\' OR m.rowid IN (SELECT f.rowid FROM messages_fts f WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+		rows, err = db.Query(ftsSQL, pattern, ftsTerm, pattern, limit)
+		if err != nil {
+			rows, err = db.Query(likeSQL, pattern, pattern, limit)
+		}
+	} else {
+		rows, err = db.Query(likeSQL, pattern, pattern, limit)
+	}
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var g globalSearchGroup
+		if err = rows.Scan(&g.ConversationID, &g.ConversationName, &g.ConversationKind, &g.MatchCount, &g.LatestTimestamp); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Groups = append(out.Groups, g)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return out, err
+	}
+	keys := loadAvatarKeys(db)
+	for i := range out.Groups {
+		out.Groups[i].AvatarID = conversationAvatarID(out.Groups[i].ConversationKind, out.Groups[i].ConversationID, uid, keys)
+		if out.Groups[i].MatchCount == 1 {
+			msgs, err := sqlGlobalSearchConversationMessages(db, out.Groups[i].ConversationID, q, 1)
+			if err == nil && len(msgs) > 0 {
+				out.Groups[i].FirstKey = msgs[0].Key
+				out.Groups[i].FirstSender = msgs[0].Sender
+				out.Groups[i].FirstSnippet = msgs[0].Snippet
+			}
 		}
 	}
 	return out, nil
+}
+
+func sqlGlobalSearchConversationMessages(db *sql.DB, convID, q string, limit int) ([]globalSearchMessage, error) {
+	out := []globalSearchMessage{}
+	convID = strings.TrimSpace(convID)
+	q = strings.TrimSpace(q)
+	if convID == "" || q == "" {
+		return out, nil
+	}
+	if limit < 1 || limit > 200 {
+		limit = 100
+	}
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	likeSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (body LIKE ? ESCAPE '\' OR sender LIKE ? ESCAPE '\') ORDER BY timestamp DESC,key DESC LIMIT ?`
+	var rows *sql.Rows
+	var err error
+	if utf8.RuneCountInString(q) >= 3 {
+		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		ftsSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (sender LIKE ? ESCAPE '\' OR rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND body LIKE ? ESCAPE '\')) ORDER BY timestamp DESC,key DESC LIMIT ?`
+		rows, err = db.Query(ftsSQL, convID, pattern, ftsTerm, pattern, limit)
+		if err != nil {
+			rows, err = db.Query(likeSQL, convID, pattern, pattern, limit)
+		}
+	} else {
+		rows, err = db.Query(likeSQL, convID, pattern, pattern, limit)
+	}
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m globalSearchMessage
+		var body string
+		if err = rows.Scan(&m.Key, &m.Sender, &m.SenderID, &m.Timestamp, &body); err != nil {
+			return out, err
+		}
+		m.Snippet = snippetAround(body, q)
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 var (
@@ -260,65 +403,110 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	args := []any{id}
-	where := ""
+	const selectCols = `SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type IN (102,1500) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`
+	scanMsg := func(rows *sql.Rows) ([]storedMessage, error) {
+		list := []storedMessage{}
+		for rows.Next() {
+			var m storedMessage
+			var reactions, rawForward string
+			var notice int
+			if e := rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo, &rawForward); e != nil {
+				return nil, e
+			}
+			m.Notice = notice != 0
+			if rawForward != "" && m.ContentType == 1500 {
+				record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
+				m.Body, m.ForwardedSummary = record.Title, record.Summary
+			}
+			if rawForward != "" && m.ContentType == 102 {
+				m.LinkTitle, m.LinkURL = shareLinkDetails(rawForward)
+			}
+			if reactions != "" {
+				_ = json.Unmarshal([]byte(reactions), &m.Reactions)
+			}
+			m.Assets = []storedAsset{}
+			list = append(list, m)
+		}
+		return list, rows.Err()
+	}
+
 	if around != "" {
 		var ts int64
 		var key string
 		if e := db.QueryRow(`SELECT timestamp,key FROM messages WHERE conversation_id=? AND key=?`, id, around).Scan(&ts, &key); e != nil {
 			return out, fmt.Errorf("未找到定位消息")
 		}
-		where = " AND (timestamp,key)<=(?,?)"
-		args = append(args, ts, key)
-	} else if after != "" {
-		b, e := base64.RawURLEncoding.DecodeString(after)
+		afterLimit := (limit - 1) / 2
+		var newer []storedMessage
+		if afterLimit > 0 {
+			nrows, e := db.Query(selectCols+` AND (timestamp,key)>(?,?) ORDER BY timestamp ASC,key ASC LIMIT ?`, id, ts, key, afterLimit)
+			if e != nil {
+				return out, e
+			}
+			newer, e = scanMsg(nrows)
+			nrows.Close()
+			if e != nil {
+				return out, e
+			}
+			for i, j := 0, len(newer)-1; i < j; i, j = i+1, j-1 {
+				newer[i], newer[j] = newer[j], newer[i]
+			}
+		}
+		beforeLimit := limit - len(newer)
+		if beforeLimit < 1 {
+			beforeLimit = 1
+		}
+		brows, e := db.Query(selectCols+` AND (timestamp,key)<=(?,?) ORDER BY timestamp DESC,key DESC LIMIT ?`, id, ts, key, beforeLimit+1)
 		if e != nil {
-			return out, fmt.Errorf("无效游标")
-		}
-		var c pageCursor
-		if e = json.Unmarshal(b, &c); e != nil || c.Key == "" {
-			return out, fmt.Errorf("无效游标")
-		}
-		where = " AND (timestamp,key)<(?,?)"
-		args = append(args, c.Timestamp, c.Key)
-	}
-	args = append(args, limit+1)
-	rows, e := db.Query(`SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type IN (102,1500) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
-	if e != nil {
-		return out, e
-	}
-	for rows.Next() {
-		var m storedMessage
-		var reactions, rawForward string
-		var notice int
-		if e = rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo, &rawForward); e != nil {
-			rows.Close()
 			return out, e
 		}
-		m.Notice = notice != 0
-		if rawForward != "" && m.ContentType == 1500 {
-			record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
-			m.Body, m.ForwardedSummary = record.Title, record.Summary
+		older, e := scanMsg(brows)
+		brows.Close()
+		if e != nil {
+			return out, e
 		}
-		if rawForward != "" && m.ContentType == 102 {
-			m.LinkTitle, m.LinkURL = shareLinkDetails(rawForward)
+		hasMore := len(older) > beforeLimit
+		if hasMore {
+			older = older[:beforeLimit]
 		}
-		if reactions != "" {
-			_ = json.Unmarshal([]byte(reactions), &m.Reactions)
+		out.Messages = append(newer, older...)
+		if hasMore && len(out.Messages) > 0 {
+			last := out.Messages[len(out.Messages)-1]
+			b, _ := json.Marshal(pageCursor{last.Timestamp, last.Key})
+			out.Next = base64.RawURLEncoding.EncodeToString(b)
 		}
-		m.Assets = []storedAsset{}
-		out.Messages = append(out.Messages, m)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return out, e
-	}
-	if len(out.Messages) > limit {
-		out.Messages = out.Messages[:limit]
-		last := out.Messages[len(out.Messages)-1]
-		b, _ := json.Marshal(pageCursor{last.Timestamp, last.Key})
-		out.Next = base64.RawURLEncoding.EncodeToString(b)
+	} else {
+		args := []any{id}
+		where := ""
+		if after != "" {
+			b, e := base64.RawURLEncoding.DecodeString(after)
+			if e != nil {
+				return out, fmt.Errorf("无效游标")
+			}
+			var c pageCursor
+			if e = json.Unmarshal(b, &c); e != nil || c.Key == "" {
+				return out, fmt.Errorf("无效游标")
+			}
+			where = " AND (timestamp,key)<(?,?)"
+			args = append(args, c.Timestamp, c.Key)
+		}
+		args = append(args, limit+1)
+		rows, e := db.Query(selectCols+where+` ORDER BY timestamp DESC,key DESC LIMIT ?`, args...)
+		if e != nil {
+			return out, e
+		}
+		list, e := scanMsg(rows)
+		rows.Close()
+		if e != nil {
+			return out, e
+		}
+		out.Messages = list
+		if len(out.Messages) > limit {
+			out.Messages = out.Messages[:limit]
+			last := out.Messages[len(out.Messages)-1]
+			b, _ := json.Marshal(pageCursor{last.Timestamp, last.Key})
+			out.Next = base64.RawURLEncoding.EncodeToString(b)
+		}
 	}
 	if len(out.Messages) > 0 {
 		keys := make([]string, len(out.Messages))
@@ -409,6 +597,26 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(map[string]any{"matches": items, "total": len(items)})
+	})
+	mux.HandleFunc("/api/global-search", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		res, e := sqlGlobalSearch(db, uid, r.URL.Query().Get("q"), limit)
+		if e != nil {
+			http.Error(w, "全局搜索失败", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("/api/global-search/messages", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		items, e := sqlGlobalSearchConversationMessages(db, r.URL.Query().Get("id"), r.URL.Query().Get("q"), limit)
+		if e != nil {
+			http.Error(w, "读取会话匹配消息失败", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]any{"messages": items, "total": len(items)})
 	})
 	mux.HandleFunc("/api/avatar", func(w http.ResponseWriter, r *http.Request) {
 		var p string
