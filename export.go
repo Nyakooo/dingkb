@@ -220,6 +220,9 @@ func scanItems(ctx context.Context, s *chatStore, uid string, progress func(stri
 		if strings.Contains(x.text, "@") {
 			x.text = resolveAtMentions(x.text, x.atIDs, names, profiles)
 		}
+		if strings.Contains(x.text, "^") {
+			x.text = resolveCaretUIDs(x.text, x.atIDs, names, profiles)
+		}
 		if x.kind == 2 || strings.Contains(x.text, "[图片]") {
 			if err := loadItemImages(ctx, s, &x, imageTable); err != nil {
 				return err
@@ -385,6 +388,54 @@ func collectDisplayNames(names map[string]string, x item) {
 }
 
 var atUIDPattern = regexp.MustCompile(`@(\d+)`)
+var caretUIDPattern = regexp.MustCompile(`\^(\d{5,})`)
+
+// resolveCaretUIDs 把钉钉系统通知里的 ^UID 占位符（如 "^100001 已将^100002 添加为群管理员"）替换为可读人名。
+func resolveCaretUIDs(text, atIDs string, fallbacks ...map[string]string) string {
+	if !strings.Contains(text, "^") {
+		return text
+	}
+	local := map[string]string{}
+	if atIDs != "" {
+		_ = json.Unmarshal([]byte(atIDs), &local)
+	}
+	matches := caretUIDPattern.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		uid := text[m[2]:m[3]]
+		if start > 0 {
+			c := text[start-1]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+				continue
+			}
+		}
+		name := strings.TrimSpace(local[uid])
+		if name == "" {
+			for _, fb := range fallbacks {
+				if v := strings.TrimSpace(fb[uid]); v != "" {
+					name = v
+					break
+				}
+			}
+		}
+		if name == "" {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteString(cleanDisplayName(name))
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
 
 // resolveAtMentions 把消息正文里的 @UID 占位符替换为可读人名。
 // 优先使用消息自带的 atIds 映射，缺失时按 UID 回退到全局姓名表和资料表。

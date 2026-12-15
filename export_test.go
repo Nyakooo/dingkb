@@ -436,3 +436,17 @@ func TestReadItemsWithoutImageTable(t *testing.T) {
 		t.Fatalf("image fallback failed: %+v", items)
 	}
 }
+
+func TestResolveCaretUIDs(t *testing.T) {
+	names := map[string]string{"100001": "张三(张三)"}
+	profiles := map[string]string{"100002": "李四"}
+	got := resolveCaretUIDs("^100001 已将^100002 添加为群管理员", "", names, profiles)
+	want := "张三 已将李四 添加为群管理员"
+	if got != want {
+		t.Fatalf("系统通知 ^UID 解析异常: got=%q want=%q", got, want)
+	}
+	// 避免误伤幂运算或未知 UID
+	if unchanged := resolveCaretUIDs("2^100001 与 ^999999", "", names, profiles); unchanged != "2^100001 与 ^999999" {
+		t.Fatalf("不应误替换: got=%q", unchanged)
+	}
+}
