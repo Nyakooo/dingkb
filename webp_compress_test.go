@@ -246,3 +246,76 @@ func TestCompressAssetsWithModeUpdatesPathAndNoReencode(t *testing.T) {
 		t.Fatalf("已有损图片不应被再次处理: %+v", again)
 	}
 }
+
+func TestSyncPreservesCompressedWebPAvatar(t *testing.T) {
+	rootDir := t.TempDir()
+	cacheDir := t.TempDir()
+	db, err := openStore(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var pngBuf bytes.Buffer
+	if err = png.Encode(&pngBuf, makeTestPhoto(128, 128)); err != nil {
+		t.Fatal(err)
+	}
+	src1 := filepath.Join(cacheDir, "avatar_v1.png")
+	if err = os.WriteFile(src1, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err = syncAvatarResource(db, rootDir, "u1", src1); err != nil {
+		t.Fatal(err)
+	}
+
+	var origPath string
+	if err = db.QueryRow(`SELECT local_path FROM avatars WHERE uid='u1'`).Scan(&origPath); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(origPath, ".png") {
+		t.Fatalf("首次同步应写入 .png: %q", origPath)
+	}
+
+	// 智能压缩将头像替换为 .webp。
+	if _, err = compressAssetsWithMode(context.Background(), db, rootDir, "avatars", compressModeSmart, nil); err != nil {
+		t.Fatal(err)
+	}
+	var webpPath, optStatus string
+	if err = db.QueryRow(`SELECT local_path, opt_status FROM avatars WHERE uid='u1'`).Scan(&webpPath, &optStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(webpPath, ".webp") || optStatus != "lossy-smart" {
+		t.Fatalf("压缩后应为 .webp 且状态为 lossy-smart: path=%q status=%q", webpPath, optStatus)
+	}
+
+	// 再次同步同一源头像：不得拷回旧 .png，也不得清空 opt_status。
+	if err = syncAvatarResource(db, rootDir, "u1", src1); err != nil {
+		t.Fatal(err)
+	}
+	var afterPath, afterStatus string
+	if err = db.QueryRow(`SELECT local_path, opt_status FROM avatars WHERE uid='u1'`).Scan(&afterPath, &afterStatus); err != nil {
+		t.Fatal(err)
+	}
+	if afterPath != webpPath || afterStatus != "lossy-smart" {
+		t.Fatalf("重复同步破坏了已压缩头像: path=%q status=%q", afterPath, afterStatus)
+	}
+	if _, err = os.Stat(filepath.Join(rootDir, filepath.FromSlash(origPath))); !os.IsNotExist(err) {
+		t.Fatalf("重复同步不应重新拷贝旧 .png 文件: %s", origPath)
+	}
+
+	// 源头像变更（新文件名）时应正常更新并重置 opt_status。
+	src2 := filepath.Join(cacheDir, "avatar_v2.png")
+	if err = os.WriteFile(src2, pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err = syncAvatarResource(db, rootDir, "u1", src2); err != nil {
+		t.Fatal(err)
+	}
+	var newPath, newStatus string
+	if err = db.QueryRow(`SELECT local_path, opt_status FROM avatars WHERE uid='u1'`).Scan(&newPath, &newStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(newPath, ".png") || newPath == origPath || newStatus != "" {
+		t.Fatalf("头像换新后应更新路径并清空 opt_status: path=%q status=%q", newPath, newStatus)
+	}
+}

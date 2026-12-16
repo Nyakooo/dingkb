@@ -524,12 +524,17 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 				if filepath.IsAbs(source) && !strings.HasPrefix(source, `\\`) {
 					if st, err := os.Stat(source); err == nil && st.Mode().IsRegular() {
 						ext := safeExtension(name)
-						local = filepath.ToSlash(filepath.Join("attachments", aid+ext))
-						var optStatus string
-						_ = tx.QueryRow(`SELECT coalesce(opt_status,'') FROM assets WHERE id=?`, aid).Scan(&optStatus)
-						upgraded, e = copyResourceReplace(source, filepath.Join(c.Root, filepath.FromSlash(local)), kind == "image" && optStatus == "")
-						if e != nil {
-							break
+						candidate := filepath.ToSlash(filepath.Join("attachments", aid+ext))
+						var existingLocal, optStatus string
+						_ = tx.QueryRow(`SELECT coalesce(local_path,''), coalesce(opt_status,'') FROM assets WHERE id=?`, aid).Scan(&existingLocal, &optStatus)
+						if existingLocal != "" && optStatus != "" && regularFileExists(filepath.Join(c.Root, filepath.FromSlash(existingLocal))) {
+							local = existingLocal
+						} else {
+							local = candidate
+							upgraded, e = copyResourceReplace(source, filepath.Join(c.Root, filepath.FromSlash(local)), kind == "image" && optStatus == "")
+							if e != nil {
+								break
+							}
 						}
 					}
 				}

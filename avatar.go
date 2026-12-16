@@ -83,13 +83,7 @@ func syncAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, progre
 			}
 			return nil
 		}
-		ext := safeExtension(filepath.Base(src))
-		rel := filepath.ToSlash(filepath.Join("avatars", idHash(uid+"\x00"+filepath.Base(src))+ext))
-		if e := copyResource(src, filepath.Join(c.Root, filepath.FromSlash(rel))); e != nil {
-			return nil
-		}
-		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET opt_status=CASE WHEN local_path=excluded.local_path THEN opt_status ELSE '' END,local_path=excluded.local_path`, uid, rel)
-		return e
+		return syncAvatarResource(db, c.Root, uid, src)
 	})
 	if e != nil {
 		return e
@@ -155,15 +149,38 @@ func syncGroupAvatars(ctx context.Context, db *sql.DB, c config, s *chatStore, p
 		if src == "" {
 			return syncRemoteAvatar(ctx, db, c.Root, "g:"+cid, media[cid], logURLs[strings.TrimPrefix(strings.TrimSpace(media[cid]), "@")], &remoteAttempts)
 		}
-		ext := safeExtension(filepath.Base(src))
-		key := "g:" + cid
-		rel := filepath.ToSlash(filepath.Join("avatars", idHash(key+"\x00"+filepath.Base(src))+ext))
-		if e := copyResource(src, filepath.Join(c.Root, filepath.FromSlash(rel))); e != nil {
-			return nil
-		}
-		_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET opt_status=CASE WHEN local_path=excluded.local_path THEN opt_status ELSE '' END,local_path=excluded.local_path`, key, rel)
-		return e
+		return syncAvatarResource(db, c.Root, "g:"+cid, src)
 	})
+}
+
+func sameAssetStem(a, b string) bool {
+	a = strings.TrimSpace(filepath.ToSlash(a))
+	b = strings.TrimSpace(filepath.ToSlash(b))
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.TrimSuffix(a, filepath.Ext(a)) == strings.TrimSuffix(b, filepath.Ext(b))
+}
+
+func regularFileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+// syncAvatarResource 同步单个头像文件；若同一源头像已压缩为其他格式（如 .webp）且文件存在，直接沿用现路径不重复拷贝原图。
+func syncAvatarResource(db *sql.DB, root, key, src string) error {
+	ext := safeExtension(filepath.Base(src))
+	rel := filepath.ToSlash(filepath.Join("avatars", idHash(key+"\x00"+filepath.Base(src))+ext))
+	var existing string
+	_ = db.QueryRow(`SELECT coalesce(local_path,'') FROM avatars WHERE uid=?`, key).Scan(&existing)
+	if sameAssetStem(existing, rel) && regularFileExists(filepath.Join(root, filepath.FromSlash(existing))) {
+		return nil
+	}
+	if e := copyResource(src, filepath.Join(root, filepath.FromSlash(rel))); e != nil {
+		return nil
+	}
+	_, e := db.Exec(`INSERT INTO avatars(uid,local_path) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET opt_status=CASE WHEN local_path=excluded.local_path THEN opt_status ELSE '' END,local_path=excluded.local_path`, key, rel)
+	return e
 }
 
 // groupAvatarMedia 从会话字段里挑出可用于群头像的 mediaId。
