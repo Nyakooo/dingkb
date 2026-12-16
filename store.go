@@ -41,6 +41,7 @@ type storedMessage struct {
 	LinkTitle        string           `json:"link_title,omitempty"`
 	ContentType      int              `json:"content_type,omitempty"`
 	Notice           bool             `json:"notice,omitempty"`
+	Edited           bool             `json:"edited,omitempty"`
 	ReplyTo          string           `json:"reply_to,omitempty"`
 	Reactions        []storedReaction `json:"reactions,omitempty"`
 	Assets           []storedAsset    `json:"assets"`
@@ -83,6 +84,10 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	if e = ensureColumn(db, "messages", "notice", `notice INTEGER NOT NULL DEFAULT 0`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if e = ensureColumn(db, "messages", "edited", "edited INTEGER NOT NULL DEFAULT 0"); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -472,7 +477,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 				break
 			}
 			body := itemBody(x)
-			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice, x.replyTo)
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice,reply_to,edited) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice, x.replyTo, x.edited)
 			if err != nil {
 				e = err
 				break
@@ -480,7 +485,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 			n, _ := res.RowsAffected()
 			batchCount += int(n)
 			if n == 0 {
-				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=?,reply_to=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.replyTo, x.key); e != nil {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=?,reply_to=?,edited=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.replyTo, x.edited, x.key); e != nil {
 					break
 				}
 				// 正文变化时才更新，避免无谓的 FTS 重建。
@@ -586,6 +591,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 }
 
 type storedMessageState struct {
+	edited         bool
 	body           string
 	reactions      string
 	notice         bool
@@ -648,7 +654,7 @@ func loadStoredMessageStates(db *sql.DB, items ...item) (map[string]storedMessag
 		where = " WHERE m.key" + filter
 	}
 
-	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''), CASE WHEN m.content_type IN (2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END FROM messages m`+where, args...)
+	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''),m.edited, CASE WHEN m.content_type IN (2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END FROM messages m`+where, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -659,7 +665,7 @@ func loadStoredMessageStates(db *sql.DB, items ...item) (map[string]storedMessag
 		var st storedMessageState
 		var notice int
 		var raw string
-		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &st.replyTo, &raw); e != nil {
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &st.replyTo, &st.edited, &raw); e != nil {
 			return nil, e
 		}
 		st.cardID = cardInstanceID(raw)
@@ -812,7 +818,7 @@ func pendingItems(items []item, known map[string]storedMessageState) []item {
 	out := items[:0]
 	for _, x := range items {
 		old, ok := known[x.key]
-		if !ok || old.dupImageAssets || old.upgradeImage || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
+		if !ok || old.dupImageAssets || old.upgradeImage || itemBody(x) != old.body || x.reactions != old.reactions || x.notice != old.notice || x.edited != old.edited || x.replyTo != old.replyTo || (x.sender != "" && x.sender != "未知发送人" && x.sender != old.sender) {
 			out = append(out, x)
 		}
 	}

@@ -34,6 +34,8 @@ type serviceAsset struct {
 }
 
 type serviceMessage struct {
+	Edited           bool             `json:"edited,omitempty"`
+	LinkURL          string           `json:"link_url,omitempty"`
 	Key              string           `json:"key"`
 	ConversationID   string           `json:"conversation_id"`
 	ConversationName string           `json:"conversation_name"`
@@ -78,13 +80,13 @@ type messageQueryResult struct {
 	HasMore    bool             `json:"has_more"`
 }
 
-const serviceMessageSelect = `SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0),m.content_type,CASE WHEN m.content_type=1500 THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END `
+const serviceMessageSelect = `SELECT m.key,m.conversation_id,c.name,c.kind,m.sender,m.sender_id,m.timestamp,m.body,coalesce(m.reactions,''),coalesce(m.notice,0),m.content_type,m.edited,CASE WHEN m.content_type IN (102,1101,1500,2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END `
 
 func scanServiceMessage(rows *sql.Rows) (serviceMessage, error) {
 	var m serviceMessage
-	var reactions, rawForward string
+	var reactions, rawSource string
 	var notice int
-	err := rows.Scan(&m.Key, &m.ConversationID, &m.ConversationName, &m.ConversationKind, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice, &m.ContentType, &rawForward)
+	err := rows.Scan(&m.Key, &m.ConversationID, &m.ConversationName, &m.ConversationKind, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &reactions, &notice, &m.ContentType, &m.Edited, &rawSource)
 	if err != nil {
 		return m, err
 	}
@@ -93,8 +95,12 @@ func scanServiceMessage(rows *sql.Rows) (serviceMessage, error) {
 	if reactions != "" {
 		_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 	}
-	if rawForward != "" {
-		record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
+	if m.ContentType == 1101 && m.Body == "[通话记录]" && json.Valid([]byte(rawSource)) {
+		m.Body = messageText(1101, rawSource)
+	}
+	_, m.LinkURL = cardLinkDetails(rawSource, m.ContentType)
+	if rawSource != "" && m.ContentType == 1500 {
+		record := forwardedPreview(forwardedAttachments(rawSource), m.Body)
 		m.ForwardedSummary = record.Summary
 	}
 	return m, nil

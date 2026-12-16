@@ -403,24 +403,25 @@ func sqlMessages(db *sql.DB, id, after, around string, limit int) (messagePage, 
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	const selectCols = `SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),CASE WHEN content_type IN (102,1500) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`
+	const selectCols = `SELECT key,conversation_id,sender,sender_id,timestamp,body,coalesce(content_type,0),coalesce(reactions,''),coalesce(notice,0),coalesce(reply_to,''),edited,CASE WHEN content_type IN (102,1101,1500,2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=messages.key),'') ELSE '' END FROM messages WHERE conversation_id=?`
 	scanMsg := func(rows *sql.Rows) ([]storedMessage, error) {
 		list := []storedMessage{}
 		for rows.Next() {
 			var m storedMessage
-			var reactions, rawForward string
+			var reactions, rawSource string
 			var notice int
-			if e := rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo, &rawForward); e != nil {
+			if e := rows.Scan(&m.Key, &m.Conversation, &m.Sender, &m.SenderID, &m.Timestamp, &m.Body, &m.ContentType, &reactions, &notice, &m.ReplyTo, &m.Edited, &rawSource); e != nil {
 				return nil, e
 			}
 			m.Notice = notice != 0
-			if rawForward != "" && m.ContentType == 1500 {
-				record := forwardedPreview(forwardedAttachments(rawForward), m.Body)
+			if m.ContentType == 1101 && m.Body == "[通话记录]" && json.Valid([]byte(rawSource)) {
+				m.Body = messageText(1101, rawSource)
+			}
+			if rawSource != "" && m.ContentType == 1500 {
+				record := forwardedPreview(forwardedAttachments(rawSource), m.Body)
 				m.Body, m.ForwardedSummary = record.Title, record.Summary
 			}
-			if rawForward != "" && m.ContentType == 102 {
-				m.LinkTitle, m.LinkURL = shareLinkDetails(rawForward)
-			}
+			m.LinkTitle, m.LinkURL = cardLinkDetails(rawSource, m.ContentType)
 			if reactions != "" {
 				_ = json.Unmarshal([]byte(reactions), &m.Reactions)
 			}

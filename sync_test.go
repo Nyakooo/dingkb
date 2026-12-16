@@ -91,3 +91,24 @@ func TestSyncAcrossBatches(t *testing.T) {
 		t.Fatalf("reply=%q err=%v", reply, err)
 	}
 }
+
+func TestSyncEditedFlag(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	runSync(t, c, s, 1)
+	for _, edited := range []bool{false, true} {
+		if edited {
+			changeSource(t, s, `UPDATE tbmsg_000 SET extension='{"editCount":"1","editTime":1797390244982}'`)
+			runSync(t, c, s, 0)
+		}
+		db, err := openStore(c.Root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := sqlMessages(db, "chat", "", "", 10)
+		db.Close()
+		if err != nil || len(page.Messages) != 1 || page.Messages[0].Edited != edited {
+			t.Fatalf("edited=%v page=%+v err=%v", edited, page, err)
+		}
+	}
+}

@@ -534,3 +534,44 @@ func TestConversationOrderByPreviewTime(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredCallDuration(t *testing.T) {
+	db, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c','测试','单聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m','c','甲',1,'[通话记录]',1101)`,
+		`INSERT INTO message_source VALUES('m','{"attachments":[{"extension":"{\"type\":\"1\",\"duration\":\"189\"}"}]}','[]')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := sqlMessages(db, "c", "", "", 10)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].Body != "[视频通话] 通话时长 03:09" {
+		t.Fatalf("%+v %v", page, err)
+	}
+	if got := messageText(1101, `{"attachments":[{"extension":{"type":0,"duration":3610}}]}`); got != "[语音通话] 通话时长 01:00:10" {
+		t.Fatal(got)
+	}
+}
+
+func TestOnlineDocumentLinks(t *testing.T) {
+	const link = "https://alidocs.dingtalk.com/i/nodes/abc?a=1&b=2"
+	for _, raw := range []string{
+		`{"attachments":[{"extension":{"searchDesc":"项目 需求 ` + link + `"}}]}`,
+		`{"attachments":[{"extension":"{\"searchDesc\":\"项目 需求 ` + link + `\"}"}]}`,
+	} {
+		if title, got := cardLinkDetails(raw, 2950); got != link || title != "项目 需求" {
+			t.Fatal(title, got)
+		}
+	}
+	for _, bad := range []string{"https://alidocs.dingtalk.com.example.org/x", "javascript:alert(1)", "https://evil@alidocs.dingtalk.com/x"} {
+		if _, got := cardLinkDetails(`{"attachments":[{"extension":{"searchDesc":"标题 `+bad+`"}}]}`, 2950); got != "" {
+			t.Fatal(got)
+		}
+	}
+}

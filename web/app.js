@@ -164,7 +164,118 @@ function avatarText(name,group){let s=(name||'').normalize('NFC');if(!group)s=s.
 const observer=new IntersectionObserver(entries=>{for(const entry of entries){if(!entry.isIntersecting)continue;observer.unobserve(entry.target);const id=entry.target.dataset.asset;if(id)loadAsset(id,true,entry.target)}},{root:content,rootMargin:'250px'});
 let lightbox=null,lightboxImg=null,lightboxHint=null,lightboxObj='',lightboxSeq=0;
 function closeLightbox(){if(!lightbox)return;lightboxSeq++;lightbox.hidden=true;lightbox.classList.remove('loading');lightboxImg.removeAttribute('src');if(lightboxObj){URL.revokeObjectURL(lightboxObj);lightboxObj=''}}
-function showLightbox(){if(!lightbox){lightbox=el('div','lightbox');const box=el('div','lightbox-inner');lightboxImg=el('img');lightboxImg.alt='';lightboxHint=el('div','lightbox-hint','图片加载中…');const close=el('button','lightbox-close','×');close.type='button';close.title='关闭';close.setAttribute('aria-label','关闭预览');close.addEventListener('click',closeLightbox);box.append(lightboxImg,lightboxHint,close);lightbox.append(box);lightbox.addEventListener('click',e=>{if(e.target===lightbox)closeLightbox()});document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!lightbox.hidden)closeLightbox()});document.body.append(lightbox)}lightbox.hidden=false}
+function showLightbox() {
+  if (!lightbox) {
+    lightbox = el('div', 'lightbox');
+    const stage = el('div', 'lightbox-inner');
+    const tools = el('div', 'image-tools');
+    const img = lightboxImg = el('img');
+    img.alt = '图片预览';
+    img.draggable = false;
+    img.title = '滚轮缩放，拖动平移，双击切换原图与适应窗口';
+    lightboxHint = el('div', 'lightbox-hint', '图片加载中…');
+    let scale = 1, angle = 0, x = 0, y = 0, drag = null, fitted = true;
+    function control(text, label, action) {
+      const button = el('button', '', text);
+      button.type = 'button';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.addEventListener('click', action);
+      tools.append(button);
+      return button;
+    }
+    const limit = (n, max) => Math.max(-max, Math.min(n, max));
+    function draw() {
+      if (!img.naturalWidth || lightbox.hidden) return;
+      const sideways = angle % 180 !== 0;
+      const w = sideways ? img.naturalHeight : img.naturalWidth;
+      const h = sideways ? img.naturalWidth : img.naturalHeight;
+      const width = stage.clientWidth, height = stage.clientHeight;
+      if (fitted) scale = Math.min(1, width / w, height / h);
+      x = limit(x, Math.max(0, (w * scale - width) / 2));
+      y = limit(y, Math.max(0, (h * scale - height) / 2));
+      img.style.transform = 'translate(' + x + 'px,' + y + 'px) rotate(' + angle + 'deg) scale(' + scale + ')';
+      img.style.cursor = x || y || w * scale > width || h * scale > height ? 'grab' : 'zoom-in';
+      percent.textContent = Math.round(scale * 100) + '%';
+    }
+    function zoom(next, event) {
+      if (!img.naturalWidth) return;
+      const rect = stage.getBoundingClientRect();
+      const px = event ? event.clientX - rect.left - rect.width / 2 : 0;
+      const py = event ? event.clientY - rect.top - rect.height / 2 : 0;
+      next = Math.min(16, Math.max(Math.min(scale, 0.05), next));
+      x = px + (x - px) * next / scale;
+      y = py + (y - py) * next / scale;
+      scale = next;
+      fitted = false;
+      draw();
+    }
+    function fit() {
+      fitted = true;
+      x = y = 0;
+      draw();
+    }
+    function reset() {
+      angle = 0;
+      drag = null;
+      fit();
+    }
+    function rotate(turn) {
+      angle = (angle + turn) % 360;
+      [x,y] = turn > 0 ? [-y,x] : [y,-x];
+      draw();
+    }
+    control('−', '缩小 (-)', () => zoom(scale / 1.25));
+    const percent = control('100%', '原始大小 (1)', () => zoom(1));
+    control('+', '放大 (+)', () => zoom(scale * 1.25));
+    control('↶', '向左旋转 90° (Shift+R)', () => rotate(-90));
+    control('↷', '向右旋转 90° (R)', () => rotate(90));
+    control('复位', '复位并适应窗口 (0)', reset);
+    const close = control('×', '关闭预览 (Esc)', closeLightbox);
+    close.className = 'lightbox-close';
+    stage.append(img, lightboxHint);
+    lightbox.append(stage, tools, close);
+    document.body.append(lightbox);
+    img.addEventListener('load', reset);
+    new ResizeObserver(draw).observe(stage);
+    stage.addEventListener('wheel', e => {
+      e.preventDefault();
+      if (e.deltaY) zoom(scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e);
+    }, {passive:false});
+    img.addEventListener('dblclick', e => fitted ? zoom(scale === 1 ? 2 : 1, e) : fit());
+    img.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      drag = {id:e.pointerId, left:e.clientX-x, top:e.clientY-y};
+      img.setPointerCapture(e.pointerId);
+    });
+    img.addEventListener('pointermove', e => {
+      if (drag?.id !== e.pointerId) return;
+      x = e.clientX - drag.left;
+      y = e.clientY - drag.top;
+      draw();
+    });
+    img.addEventListener('lostpointercapture', () => { drag = null; });
+    lightbox.addEventListener('click', e => {
+      if (e.target === stage || e.target === lightbox) closeLightbox();
+    });
+    document.addEventListener('keydown', e => {
+      if (lightbox.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.stopPropagation();
+      switch (e.key.toLowerCase()) {
+        case 'escape': closeLightbox(); break;
+        case '+': case '=': zoom(scale * 1.25); break;
+        case '-': zoom(scale / 1.25); break;
+        case 'r': rotate(e.shiftKey ? -90 : 90); break;
+        case '0': reset(); break;
+        case '1': zoom(1); break;
+        default: return;
+      }
+      e.preventDefault();
+    }, true);
+  }
+  lightbox.hidden = false;
+  lightbox.querySelector('.lightbox-close').focus({preventScroll:true});
+}
 function openLightbox(src){lightboxSeq++;showLightbox();lightbox.classList.remove('loading');lightboxImg.src=src}
 async function openAssetLightbox(id,name){const seq=++lightboxSeq;showLightbox();lightbox.classList.add('loading');lightboxImg.removeAttribute('src');lightboxImg.alt=name||'图片';lightboxHint.textContent='图片加载中…';try{const r=await api('/api/asset?id='+encodeURIComponent(id)+'&full=1');const u=URL.createObjectURL(await r.blob());if(lightbox.hidden||seq!==lightboxSeq){URL.revokeObjectURL(u);return}if(lightboxObj)URL.revokeObjectURL(lightboxObj);lightboxObj=u;lightboxImg.src=u;lightbox.classList.remove('loading')}catch{lightboxHint.textContent='图片加载失败'}}
 async function loadAsset(id,image,target,thumbnail=image){try{const r=await api('/api/asset?id='+encodeURIComponent(id)+(thumbnail?'&thumb=1':''));const blob=await r.blob();if(!target.isConnected)return;const u=URL.createObjectURL(blob);urls.push(u);target.replaceChildren();if(image){const img=el('img');img.alt='聊天图片，点击放大预览';img.src=u;img.tabIndex=0;img.title='点击放大预览';img.addEventListener('click',()=>openAssetLightbox(id,target.dataset.name));img.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openAssetLightbox(id,target.dataset.name)}});target.append(img)}else{const a=el('a','asset',target.dataset.name||'下载附件');a.href=u;a.download=target.dataset.name||'附件';target.append(a);a.click()}}catch{target.textContent='附件暂不可用'}}
@@ -237,8 +348,31 @@ function meetingCardNode(message) {
   card.append(content, toggle);
   return card;
 }
+function documentPermissionNode(message) {
+  if (message.content_type !== 2950) return null;
+  const match = /^(我申请开通|我已为你开通|我已拒绝帮你开通)\s*(.+?)\s*(仅可查看|可查看\/下载|可查看|可编辑|可管理|可评论)权限$/.exec(message.body.trim());
+  if (!match) return null;
+  const [, action, subject, permission] = match;
+  const name = subject.replace(/\s*文档$/, '').replace(/^文档(?=.)/, '').trim();
+  if (!name) return null;
+  const request = action === '我申请开通';
+  const denied = action === '我已拒绝帮你开通';
+  const card = el('div', 'permission-card');
+  const header = el('div', 'permission-header', request ? '文档 · 权限申请' : '文档 · 申请结果');
+  if (!request) {
+    header.append(el('span', denied ? 'permission-denied' : 'permission-granted', denied ? '已拒绝' : '已开通'));
+  }
+  const info = el('div', 'permission-info');
+  info.append(el('strong', 'permission-name', name));
+  const details = el('div', 'permission-details');
+  details.append(el('span', '', '申请权限'), el('strong', '', permission));
+  info.append(details);
+  card.append(header, info);
+  return card;
+}
+
 function shareLinkNode(message) {
-  if (message.content_type !== 102 || !message.link_url) return null;
+  if (!message.link_url) return null;
   let url;
   try { url = new URL(message.link_url); } catch { return null; }
   if (!['http:', 'https:'].includes(url.protocol)) return null;
@@ -247,6 +381,16 @@ function shareLinkNode(message) {
   card.target = '_blank';
   card.rel = 'noopener noreferrer';
   card.title = message.link_url;
+  if (url.hostname === 'alidocs.dingtalk.com' && url.protocol === 'https:') {
+    const parts = /^\[([^\]]+)\]\s*(.+)$/.exec(message.body);
+    card.classList.add('online-doc');
+    card.append(
+      el('span', 'doc-kind', parts?.[1] || '在线文档'),
+      el('strong', 'doc-title', message.link_title || parts?.[2] || message.body),
+      el('span', 'doc-open', '查看 ↗')
+    );
+    return card;
+  }
   card.append(
     el('span', 'share-link-domain', url.hostname),
     el('strong', 'share-link-title', message.link_title || '分享链接'),
@@ -368,7 +512,23 @@ async function openForwardedRecord(message) {
   }
 }
 function noticeNode(m){const hint=/仅你可见/.test(m.body);const row=el('div','notice'+(hint?' notice-hint':'')),body=el('div','notice-body');row.dataset.key=m.key;renderMarkdown(body,m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){node.append(assetNode(a))}else{node.textContent=name}});row.append(body);return row}
-function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}const meeting=meetingCardNode(m);const shareLink=shareLinkNode(m);if(shareLink){row.classList.add('share-link-message');bubble.classList.add('share-link-bubble')}const attendance=attendanceResultNode(m);if(attendance||(m.content_type===2950&&m.sender==='考勤打卡'&&m.body.startsWith('打卡提醒\n\n')))row.classList.add('attendance-message');if(meeting){bubble.append(meeting)}else if(shareLink){bubble.append(shareLink)}else if(attendance){bubble.append(attendance)}else if(m.content_type===1500){bubble.classList.add('forwarded-bubble');bubble.append(forwardedCard(m))}else renderMarkdown(body,calendar?calendar.detail:m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
+function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}const meeting=meetingCardNode(m);const shareLink=shareLinkNode(m);if(shareLink){row.classList.add('share-link-message');bubble.classList.add('share-link-bubble')}const attendance=attendanceResultNode(m);if(attendance||(m.content_type===2950&&m.sender==='考勤打卡'&&m.body.startsWith('打卡提醒\n\n')))row.classList.add('attendance-message');const call=m.content_type===1101 && /^\[(视频通话|语音通话)\] (.+)$/.exec(m.body);const permissionCard=documentPermissionNode(m);
+if(permissionCard){
+  row.classList.add('permission-message');
+  bubble.classList.add('permission-bubble');
+  bubble.append(permissionCard);
+}else if(call){
+  bubble.classList.add('call-bubble');
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  icon.setAttribute('viewBox','0 0 24 24');
+  icon.setAttribute('aria-label',call[1]);
+  icon.setAttribute('role','img');
+  const path = document.createElementNS(icon.namespaceURI,'path');
+  path.setAttribute('d',call[1]==='视频通话' ? 'M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z M16 10l6-4v12l-6-4Z' : 'M4 3h4l2 5-3 2a16 16 0 0 0 7 7l2-3 5 2v4c-1 4-10 0-14-4S0 4 4 3Z');
+  icon.append(path);
+  bubble.title=call[1];
+  bubble.append(icon,call[2]);
+}else if(meeting){bubble.append(meeting)}else if(shareLink){bubble.append(shareLink)}else if(attendance){bubble.append(attendance)}else if(m.content_type===1500){bubble.classList.add('forwarded-bubble');bubble.append(forwardedCard(m))}else renderMarkdown(body,calendar?calendar.detail:m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){used.add(a.id);node.append(assetNode(a))}else{node.textContent='附件未缓存：'+name}},m.content_type===1200);if(m.reply_to){const bq=bubble.querySelector('blockquote');if(bq){bq.classList.add('quote-jump');bq.title='点击定位原消息';bq.tabIndex=0;bq.setAttribute('role','button');const go=e=>{if(e.target.closest('a,img,button'))return;e.preventDefault();jumpToMessage(m.reply_to)};bq.addEventListener('click',go);bq.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')go(e)})}}for(const a of m.assets){if(!used.has(a.id))bubble.append(assetNode(a))};if(m.edited)bubble.append(el('div','message-edited','已编辑'));const reactions=reactionsNode(m.reactions);if(reactions)bubble.append(reactions);main.append(meta,bubble);row.append(avatar,main);row.dataset.key=m.key;return row}
 function pad2(n){return String(n).padStart(2,'0')}
 function hmTime(ts){const d=new Date(ts);return pad2(d.getHours())+':'+pad2(d.getMinutes())}
 function fullTime(ts){const d=new Date(ts);return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`}
@@ -440,7 +600,47 @@ async function showChatMatch(i){const n=chatMatches.length;if(!n)return;chatInde
 async function runChatSearch(q){q=(q||'').trim();chatQuery=q;const seq=++chatSeq;if(!selected||!q){chatMatches=[];chatIndex=-1;updateChatNav();applyHighlights();return false}try{const r=await(await api('/api/search?id='+encodeURIComponent(selected)+'&q='+encodeURIComponent(q))).json();if(seq!==chatSeq)return false;chatMatches=r.matches||[];if(!chatMatches.length){chatIndex=-1;updateChatNav();applyHighlights();flashNoMatch();return false}await showChatMatch(chatMatches.length-1);return true}catch(e){if(seq===chatSeq){chatMatches=[];chatIndex=-1;updateChatNav();applyHighlights();flashNoMatch()}return false}}
 function flashNoMatch(){chatSearchEl.classList.add('no-match');clearTimeout(flashNoMatch.t);flashNoMatch.t=setTimeout(()=>chatSearchEl.classList.remove('no-match'),900)}
 async function loadPage(initial=false){if(!selected||loading||(!initial&&!nextCursor))return;const id=selected,version=openID;loading=true;const priorHeight=content.scrollHeight,priorTop=content.scrollTop;try{const params=new URLSearchParams({id,limit:'50'});if(!initial)params.set('before',nextCursor);const page=await(await api('/api/messages?'+params)).json();if(version!==openID)return;if(page.self_uid)selfUID=page.self_uid;nextCursor=page.next;if(initial)clean();const fragment=pageNodes(page.messages);if(initial)content.append(fragment);else content.prepend(fragment);visibleCount+=page.messages.length;if(!visibleCount){showEmpty('这个会话暂无可显示的消息')}summary.textContent=`已加载 ${visibleCount} 条${nextCursor?' · 向上滚动加载更多':' · 已到最早消息'}`;if(initial)content.scrollTop=content.scrollHeight;else content.scrollTop=content.scrollHeight-priorHeight+priorTop;applyHighlights()}catch(e){if(version===openID)summary.textContent='加载失败：'+e.message}finally{if(version===openID)loading=false}}
-async function open(c,query='',targetKey='',flashQuery=''){selected=c.id;openID++;loading=false;nextCursor='';chatQuery='';chatMatches=[];chatIndex=-1;chatSeq++;chatSearchEl.value=query;updateChatNav();renderList(matches);title.textContent=c.name;showEmpty('正在读取聊天记录…');if(targetKey){applyHighlights();try{await loadAround(targetKey);if(selected===c.id)await jumpToMessage(targetKey,flashQuery,true)}catch{if(selected===c.id)await loadPage(true)}}else if(query){if(!await runChatSearch(query)&&selected===c.id)await loadPage(true)}else{applyHighlights();await loadPage(true)}}
+let copyFeedbackTimer;
+function setConversationTitle(name) {
+  const button = el('button', 'copy-conversation-name', name);
+  button.type = 'button';
+  button.title = name + '（点击复制）';
+  button.setAttribute('aria-label', '复制会话名称 ' + name);
+  button.addEventListener('click', async () => {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(name);
+      copied = true;
+    } catch {
+      const field = el('textarea', 'copy-name-field');
+      field.value = name;
+      document.body.append(field);
+      try {
+        field.select();
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        field.remove();
+        button.focus({preventScroll:true});
+      }
+    }
+    let status = document.getElementById('copy-name-status');
+    if (!status) {
+      status = el('div');
+      status.id = 'copy-name-status';
+      status.setAttribute('role', 'status');
+      document.body.append(status);
+    }
+    status.textContent = copied ? '✓ 复制成功' : '复制失败，请检查剪贴板权限';
+    status.hidden = false;
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = setTimeout(() => { status.hidden = true; }, 1600);
+  });
+  title.replaceChildren(button);
+}
+
+async function open(c,query='',targetKey='',flashQuery=''){selected=c.id;openID++;loading=false;nextCursor='';chatQuery='';chatMatches=[];chatIndex=-1;chatSeq++;chatSearchEl.value=query;updateChatNav();renderList(matches);setConversationTitle(c.name);showEmpty('正在读取聊天记录…');if(targetKey){applyHighlights();try{await loadAround(targetKey);if(selected===c.id)await jumpToMessage(targetKey,flashQuery,true)}catch{if(selected===c.id)await loadPage(true)}}else if(query){if(!await runChatSearch(query)&&selected===c.id)await loadPage(true)}else{applyHighlights();await loadPage(true)}}
 content.addEventListener('scroll',()=>{if(content.scrollTop<120&&nextCursor&&!loading)loadPage()});
 async function refresh(){const seq=++searchID;try{const q=search.value.trim();const result=await(await api('/api/conversations?q='+encodeURIComponent(q))).json();if(seq!==searchID)return;conversations=result;renderList(result);if(selected){const c=result.find(x=>x.id===selected);if(c){await open(c,chatQuery);return}}if(!selected){title.textContent='选择一个会话';showEmpty('从左侧选择一个会话');summary.textContent='选择会话以开始浏览'}}catch(e){showEmpty(e.message)}}
 let debounce;search.addEventListener('input',()=>{clearTimeout(debounce);debounce=setTimeout(async()=>{const seq=++searchID;try{const result=await(await api('/api/conversations?q='+encodeURIComponent(search.value.trim()))).json();if(seq===searchID)renderList(result)}catch(e){summary.textContent=e.message}},250)});

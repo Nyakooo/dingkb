@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,7 +105,11 @@ func (s *chatStore) conversations(limit, offset int, keyword string) ([]chatConv
 	}
 	return out, total, rows.Err()
 }
-func shareLinkDetails(raw string) (string, string) {
+func cardLinkDetails(raw string, kind int) (string, string) {
+	document := kind == 2900 || kind == 2950
+	if kind != 102 && !document {
+		return "", ""
+	}
 	var data struct {
 		Attachments []struct {
 			URL       string          `json:"url"`
@@ -122,10 +127,11 @@ func shareLinkDetails(raw string) (string, string) {
 		extension = []byte(encoded)
 	}
 	var fields struct {
-		Title     string `json:"title"`
-		Text      string `json:"text"`
-		Desc      string `json:"desc"`
-		SourceURL string `json:"source_url"`
+		Title      string `json:"title"`
+		Text       string `json:"text"`
+		Desc       string `json:"desc"`
+		SourceURL  string `json:"source_url"`
+		SearchDesc string `json:"searchDesc"`
 	}
 	_ = json.Unmarshal(extension, &fields)
 	title := strings.TrimSpace(fields.Title)
@@ -138,10 +144,22 @@ func shareLinkDetails(raw string) (string, string) {
 	if title == "" {
 		title = strings.TrimSpace(attachment.Title)
 	}
-	for _, link := range []string{attachment.URL, fields.SourceURL} {
+	links := []string{attachment.URL, fields.SourceURL}
+	if document {
+		links = append(links, strings.Fields(fields.SearchDesc)...)
+	}
+	for _, link := range links {
 		link = strings.TrimSpace(link)
 		parsed, err := url.Parse(link)
 		if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
+			if document {
+				if parsed.Scheme != "https" || parsed.Host != "alidocs.dingtalk.com" || parsed.User != nil || len(parsed.Path) <= 1 || strings.Contains(link, "\\") {
+					continue
+				}
+				if strings.HasSuffix(fields.SearchDesc, link) {
+					title = strings.TrimSpace(strings.TrimSuffix(fields.SearchDesc, link))
+				}
+			}
 			return plainTemplateText(title), link
 		}
 	}
@@ -245,7 +263,24 @@ func messageText(kind int, raw string, rowExtensions ...string) string {
 	case 600:
 		return namedAttachment(ext, "name", "[名片]")
 	case 1101:
-		return "[通话记录]"
+		label := "通话记录"
+		switch fmt.Sprint(ext["type"]) {
+		case "1":
+			label = "视频通话"
+		case "0":
+			label = "语音通话"
+		}
+		seconds, err := strconv.Atoi(fmt.Sprint(ext["duration"]))
+		if err != nil || seconds < 0 {
+			return "[" + label + "]"
+		}
+		if seconds == 0 && fmt.Sprint(ext["state"]) == "1" {
+			return "[" + label + "] 未接通"
+		}
+		if seconds >= 3600 {
+			return fmt.Sprintf("[%s] 通话时长 %02d:%02d:%02d", label, seconds/3600, seconds/60%60, seconds%60)
+		}
+		return fmt.Sprintf("[%s] 通话时长 %02d:%02d", label, seconds/60, seconds%60)
 	case 1600:
 		return namedAttachment(ext, "dingContent", "[DING]")
 	case 2900, 2950:

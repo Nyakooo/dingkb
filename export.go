@@ -16,6 +16,7 @@ import (
 )
 
 type item struct {
+	edited                                          bool
 	key, cid, title, sender, text, raw, attachments string
 	senderID                                        string
 	extension, reactions, atIDs, replyTo            string
@@ -209,6 +210,14 @@ func scanItems(ctx context.Context, s *chatStore, uid string, progress func(stri
 		}
 
 		x.reactions = reactionJSON(x.extension, profiles)
+		if strings.Contains(x.extension, "editCount") || strings.Contains(x.extension, "editTime") {
+			var fields map[string]any
+			if json.Unmarshal([]byte(x.extension), &fields) == nil {
+				count, _ := strconv.ParseInt(stringField(fields["editCount"]), 10, 64)
+				when, _ := strconv.ParseInt(stringField(fields["editTime"]), 10, 64)
+				x.edited = count > 0 || when > 0
+			}
+		}
 		if mid := replySourceMid(x.extension); mid != "" {
 			if target := replies[x.cid+"\x00"+mid]; target != x.key {
 				x.replyTo = target
