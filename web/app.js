@@ -680,8 +680,9 @@ function appendHighlighted(target, text, query) {
     i = j + q.length;
   }
 }
-let gsDialog = null, gsInput = null, gsResults = null, gsDetail = null, gsDetailTitle = null, gsDetailList = null, gsClear = null, gsSeq = 0, gsDetailSeq = 0, gsTimer = 0, gsActiveIdx = -1, gsQuery = '';
+let gsDialog = null, gsInput = null, gsResults = null, gsDetail = null, gsDetailTitle = null, gsDetailList = null, gsClear = null, gsSeq = 0, gsDetailSeq = 0, gsTimer = 0, gsActiveIdx = -1, gsQuery = '', gsAbort = null;
 function closeGlobalSearch() {
+  if (gsAbort) { gsAbort.abort(); gsAbort = null; }
   if (gsDialog && gsDialog.open) gsDialog.close();
 }
 function closeGlobalSearchDetail() {
@@ -765,95 +766,191 @@ async function openGlobalSearchDetail(group, itemEl) {
     if (seq === gsDetailSeq) gsDetailList.replaceChildren(el('div', 'gs-empty', '加载失败：' + (err.message || err)));
   }
 }
+function buildGlobalSearchGroupItem(g, q) {
+  const item = el('button', 'gs-item');
+  item.type = 'button';
+  const av = avatarEl(avatarText(g.conversation_name, g.conversation_kind === '群聊'), g.avatar_id, 'sender-color-' + senderColor(g.conversation_name));
+  const body = el('div', 'gs-body');
+  const head = el('div', 'gs-head');
+  head.append(
+    el('span', 'gs-title', g.conversation_name),
+    el('span', 'gs-badge', g.conversation_kind === '群聊' ? '群聊' : '单聊'),
+    el('span', 'gs-time', convTime(g.latest_timestamp))
+  );
+  const sub = el('div', 'gs-sub');
+  body.append(head, sub);
+  const arrow = el('span', 'gs-chevron', '›');
+  arrow.setAttribute('aria-hidden', 'true');
+  item.append(av, body, arrow);
+  let current = g;
+  const update = (nextG, isFast) => {
+    current = nextG;
+    sub.replaceChildren();
+    if (nextG.match_count === 1 && nextG.first_key && !isFast) {
+      if (nextG.first_sender) {
+        const s = el('strong', 'gs-sender');
+        appendHighlighted(s, nextG.first_sender, q);
+        sub.append(s, document.createTextNode('：'));
+      }
+      appendHighlighted(sub, nextG.first_snippet || '1 条相关聊天记录', q);
+      arrow.hidden = true;
+    } else if (isFast && nextG.first_snippet) {
+      if (nextG.first_sender) {
+        const s = el('strong', 'gs-sender');
+        appendHighlighted(s, nextG.first_sender, q);
+        sub.append(s, document.createTextNode('：'));
+      }
+      appendHighlighted(sub, nextG.first_snippet, q);
+      arrow.hidden = false;
+    } else {
+      sub.textContent = `${nextG.match_count} 条相关聊天记录`;
+      arrow.hidden = nextG.match_count <= 1;
+    }
+  };
+  update(g, false);
+  item.addEventListener('click', () => {
+    if (current.match_count === 1 && current.first_key && arrow.hidden) {
+      closeGlobalSearch();
+      ensureAdminClosed();
+      const conv = resolveConvObj(current.conversation_id, current.conversation_name, current.conversation_kind, current.avatar_id);
+      open(conv, '', current.first_key, q);
+    } else {
+      openGlobalSearchDetail(current, item);
+    }
+  });
+  return { item, update };
+}
+
 async function runGlobalSearch(raw) {
   const q = (raw || '').trim();
   gsQuery = q;
   const seq = ++gsSeq;
+  if (gsAbort) { gsAbort.abort(); gsAbort = null; }
   closeGlobalSearchDetail();
   if (!q) {
     renderGlobalSearchEmpty('输入关键词搜索全库群组、人名或聊天记录');
     return;
   }
   renderGlobalSearchEmpty('正在搜索…');
+  const controller = new AbortController();
+  gsAbort = controller;
   try {
-    const data = await (await api('/api/global-search?q=' + encodeURIComponent(q) + '&limit=50')).json();
+    const resp = await fetch('/api/global-search/stream?q=' + encodeURIComponent(q) + '&limit=50', { signal: controller.signal });
+    if (!resp.ok) throw new Error((await resp.text()).trim() || '搜索失败');
     if (seq !== gsSeq) return;
-    const convs = data.conversations || [];
-    const groups = data.groups || [];
-    if (!convs.length && !groups.length) {
-      renderGlobalSearchEmpty('没有找到匹配“' + q + '”的会话或聊天记录');
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    if (convs.length) {
-      frag.append(el('div', 'gs-section', `会话 · ${convs.length}`));
-      for (const c of convs) {
-        const item = el('button', 'gs-item');
-        item.type = 'button';
-        const av = avatarEl(avatarText(c.name, c.kind === '群聊'), c.avatar_id, 'sender-color-' + senderColor(c.name));
-        const body = el('div', 'gs-body');
-        const head = el('div', 'gs-head');
-        const nameEl = el('span', 'gs-title');
-        appendHighlighted(nameEl, c.name, q);
-        head.append(nameEl, el('span', 'gs-badge', c.kind === '群聊' ? '群聊' : '单聊'), el('span', 'gs-time', convTime(c.latest)));
-        body.append(head, el('div', 'gs-sub', `${c.count} 条消息` + (c.preview ? ' · ' + c.preview : '')));
-        item.append(av, body);
-        item.addEventListener('click', () => {
-          closeGlobalSearch();
-          ensureAdminClosed();
-          open(c);
-        });
-        frag.append(item);
-      }
-    }
-    if (groups.length) {
-      frag.append(el('div', 'gs-section', `聊天记录 · ${groups.length} 个会话`));
-      for (const g of groups) {
-        const item = el('button', 'gs-item');
-        item.type = 'button';
-        const av = avatarEl(avatarText(g.conversation_name, g.conversation_kind === '群聊'), g.avatar_id, 'sender-color-' + senderColor(g.conversation_name));
-        const body = el('div', 'gs-body');
-        const head = el('div', 'gs-head');
-        head.append(
-          el('span', 'gs-title', g.conversation_name),
-          el('span', 'gs-badge', g.conversation_kind === '群聊' ? '群聊' : '单聊'),
-          el('span', 'gs-time', convTime(g.latest_timestamp))
-        );
-        const sub = el('div', 'gs-sub');
-        if (g.match_count === 1 && g.first_key) {
-          if (g.first_sender) {
-            const s = el('strong', 'gs-sender');
-            appendHighlighted(s, g.first_sender, q);
-            sub.append(s, document.createTextNode('：'));
+
+    let mounted = false;
+    let convCount = 0;
+    const convSection = el('div', 'gs-section-wrap');
+    const groupSection = el('div', 'gs-section-wrap');
+    let groupHeader = null;
+    const groupMap = new Map();
+    const loadingEl = el('div', 'gs-loading', '正在持续检索更多聊天记录…');
+
+    const ensureMounted = () => {
+      if (mounted) return;
+      mounted = true;
+      gsActiveIdx = -1;
+      gsResults.replaceChildren(convSection, groupSection, loadingEl);
+    };
+    const updateGroupHeader = streaming => {
+      if (!groupHeader) return;
+      groupHeader.textContent = `聊天记录 · ${groupMap.size} 个会话` + (streaming ? ' · 持续加载中…' : '');
+    };
+
+    const handleEvent = msg => {
+      if (!msg || seq !== gsSeq) return;
+      if (msg.type === 'conversations') {
+        const convs = msg.items || [];
+        convCount = convs.length;
+        if (convs.length) {
+          ensureMounted();
+          const frag = document.createDocumentFragment();
+          frag.append(el('div', 'gs-section', `会话 · ${convs.length}`));
+          for (const c of convs) {
+            const item = el('button', 'gs-item');
+            item.type = 'button';
+            const av = avatarEl(avatarText(c.name, c.kind === '群聊'), c.avatar_id, 'sender-color-' + senderColor(c.name));
+            const body = el('div', 'gs-body');
+            const head = el('div', 'gs-head');
+            const nameEl = el('span', 'gs-title');
+            appendHighlighted(nameEl, c.name, q);
+            head.append(nameEl, el('span', 'gs-badge', c.kind === '群聊' ? '群聊' : '单聊'), el('span', 'gs-time', convTime(c.latest)));
+            body.append(head, el('div', 'gs-sub', `${c.count} 条消息` + (c.preview ? ' · ' + c.preview : '')));
+            item.append(av, body);
+            item.addEventListener('click', () => {
+              closeGlobalSearch();
+              ensureAdminClosed();
+              open(c);
+            });
+            frag.append(item);
           }
-          appendHighlighted(sub, g.first_snippet || '1 条相关聊天记录', q);
-        } else {
-          sub.textContent = `${g.match_count} 条相关聊天记录`;
+          convSection.replaceChildren(frag);
+          if (gsActiveIdx < 0) setGlobalSearchActive(0);
         }
-        body.append(head, sub);
-        item.append(av, body);
-        if (g.match_count > 1) {
-          const arrow = el('span', 'gs-chevron', '›');
-          arrow.setAttribute('aria-hidden', 'true');
-          item.append(arrow);
+      } else if (msg.type === 'groups') {
+        const items = msg.items || [];
+        if (!items.length) return;
+        const isFast = msg.phase === 'fast';
+        ensureMounted();
+        if (!groupHeader) {
+          groupHeader = el('div', 'gs-section', '');
+          groupSection.append(groupHeader);
         }
-        item.addEventListener('click', () => {
-          if (g.match_count === 1 && g.first_key) {
-            closeGlobalSearch();
-            ensureAdminClosed();
-            const conv = resolveConvObj(g.conversation_id, g.conversation_name, g.conversation_kind, g.avatar_id);
-            open(conv, '', g.first_key, q);
+        for (const g of items) {
+          const existing = groupMap.get(g.conversation_id);
+          if (existing) {
+            existing.update(g, isFast);
           } else {
-            openGlobalSearchDetail(g, item);
+            const built = buildGlobalSearchGroupItem(g, q);
+            built.update(g, isFast);
+            groupMap.set(g.conversation_id, built);
+            groupSection.append(built.item);
           }
-        });
-        frag.append(item);
+        }
+        updateGroupHeader(true);
+        if (gsActiveIdx < 0) setGlobalSearchActive(0);
+      } else if (msg.type === 'done') {
+        loadingEl.remove();
+        updateGroupHeader(false);
+        if (!convCount && !groupMap.size) {
+          renderGlobalSearchEmpty('没有找到匹配“' + q + '”的会话或聊天记录');
+        }
+      }
+    };
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (seq !== gsSeq) return;
+      if (value) buf += decoder.decode(value, { stream: !done });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          try { handleEvent(JSON.parse(line)); } catch { /* 忽略半包异常 */ }
+        }
+      }
+      if (done) break;
+    }
+    if (buf.trim()) {
+      try { handleEvent(JSON.parse(buf.trim())); } catch {}
+    }
+    if (seq === gsSeq) {
+      loadingEl.remove();
+      updateGroupHeader(false);
+      if (!convCount && !groupMap.size) {
+        renderGlobalSearchEmpty('没有找到匹配“' + q + '”的会话或聊天记录');
       }
     }
-    gsResults.replaceChildren(frag);
-    setGlobalSearchActive(0);
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     if (seq === gsSeq) renderGlobalSearchEmpty('搜索失败：' + (err.message || err));
+  } finally {
+    if (gsAbort === controller) gsAbort = null;
   }
 }
 function openGlobalSearch() {

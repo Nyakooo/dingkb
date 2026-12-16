@@ -57,7 +57,7 @@ func openStore(root string) (*sql.DB, error) {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_time ON messages(timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_sender_time ON messages(sender_id,timestamp DESC,key DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
+	for _, q := range []string{`PRAGMA busy_timeout=5000`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, `CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, latest INTEGER NOT NULL DEFAULT 0)`, `CREATE TABLE IF NOT EXISTS messages(key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender TEXT NOT NULL, sender_id TEXT NOT NULL DEFAULT '', timestamp INTEGER NOT NULL, body TEXT NOT NULL, content_type INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '', notice INTEGER NOT NULL DEFAULT 0, FOREIGN KEY(conversation_id) REFERENCES conversations(id))`, `CREATE INDEX IF NOT EXISTS messages_page ON messages(conversation_id,timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_time ON messages(timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_sender_time ON messages(sender_id,timestamp DESC,key DESC)`, `CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender,timestamp DESC)`, `CREATE TABLE IF NOT EXISTS message_source(message_key TEXT PRIMARY KEY,raw_content TEXT NOT NULL,raw_attachments TEXT NOT NULL,FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,message_key TEXT NOT NULL,name TEXT NOT NULL,source TEXT NOT NULL DEFAULT '',local_path TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT '',FOREIGN KEY(message_key) REFERENCES messages(key))`, `CREATE INDEX IF NOT EXISTS assets_message ON assets(message_key)`, `CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`, `CREATE TABLE IF NOT EXISTS avatars(uid TEXT PRIMARY KEY,local_path TEXT NOT NULL)`} {
 		if _, e = db.Exec(q); e != nil {
 			db.Close()
 			return nil, e
@@ -276,6 +276,22 @@ func cacheCandidates(base string) map[string][]string {
 	}
 	return found
 }
+func loadKnownSenderNames(db *sql.DB) map[string]string {
+	out := map[string]string{}
+	rows, err := db.Query(`SELECT sender_id, sender FROM messages WHERE sender_id<>'' AND sender<>'' GROUP BY sender_id`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if rows.Scan(&id, &name) == nil && id != "" && name != "" && name != id && name != "未知发送人" {
+			out[id] = name
+		}
+	}
+	return out
+}
+
 func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(string, int, int)) (int, error) {
 	db, e := openStore(c.Root)
 	if e != nil {
@@ -326,7 +342,20 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 
 		return nil
 	}
-	e = scanItems(ctx, s, c.UID, progress, prepare, func(items []item) error {
+	// 增量同步水位线：已有历史消息时仅回扫最近 3 天窗口，覆盖新增、编辑、撤回、表情回应与卡片延迟加载，
+	// 避免每次同步重扫全部数万条历史消息。
+	const incrementalOverlapMs int64 = 3 * 24 * 3600 * 1000
+	var maxTS int64
+	_ = db.QueryRow(`SELECT coalesce(MAX(timestamp),0) FROM messages`).Scan(&maxTS)
+	var sinceTs int64
+	if maxTS > incrementalOverlapMs {
+		sinceTs = maxTS - incrementalOverlapMs
+	} else if maxTS > 0 {
+		sinceTs = 1
+	}
+	seedNames := loadKnownSenderNames(db)
+
+	e = scanItems(ctx, s, c.UID, sinceTs, seedNames, progress, prepare, func(items []item) error {
 		known, err := loadStoredMessageStates(db, items...)
 		if err != nil {
 			return err

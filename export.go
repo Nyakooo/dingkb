@@ -41,7 +41,7 @@ const profileNameExpr = `CASE WHEN coalesce(u.realName,'')<>'' AND coalesce(u.ni
 
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	var out []item
-	err := scanItems(context.Background(), s, uid, progress, nil, func(batch []item) error {
+	err := scanItems(context.Background(), s, uid, 0, nil, progress, nil, func(batch []item) error {
 		out = append(out, batch...)
 		return nil
 	})
@@ -116,8 +116,8 @@ func loadChatConversations(ctx context.Context, s *chatStore, uid string, profil
 	return out, rows.Err()
 }
 
-// consume 返回后复用批次缓冲区。跨批次的引用、姓名和卡片先统一收集。
-func scanItems(ctx context.Context, s *chatStore, uid string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
+// consume 返回后复用批次缓冲区。sinceTs > 0 时仅增量扫描该时间之后的消息，并结合 seedNames 补全历史人名。
+func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, seedNames map[string]string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
 	source := messageSource(s)
 	profiles, err := loadChatProfiles(ctx, s)
 	if err != nil {
@@ -129,9 +129,19 @@ func scanItems(ctx context.Context, s *chatStore, uid string, progress func(stri
 	}
 	// 先收集跨批次依赖，只有存在引用时才建立消息 ID 索引。
 	names := map[string]string{}
+	for k, v := range seedNames {
+		names[k] = v
+	}
 	var cards []item
 	replies := map[string]string{}
-	meta, err := s.db.QueryContext(ctx, `SELECT cid,coalesce(contentType,0),coalesce(content,''),coalesce(attachments,''),coalesce(extension,''),coalesce(atIds,'') FROM `+source+` WHERE contentType=2950 OR atIds<>'' OR instr(content,'atOpenIds') OR instr(attachments,'sourceNick') OR instr(extension,'sourceMessageId') ORDER BY createdAt,primaryKey`)
+	metaSQL := `SELECT cid,coalesce(contentType,0),coalesce(content,''),coalesce(attachments,''),coalesce(extension,''),coalesce(atIds,'') FROM ` + source + ` WHERE (contentType=2950 OR atIds<>'' OR instr(content,'atOpenIds') OR instr(attachments,'sourceNick') OR instr(extension,'sourceMessageId'))`
+	var metaArgs []any
+	if sinceTs > 0 {
+		metaSQL += ` AND coalesce(createdAt,0)>=?`
+		metaArgs = append(metaArgs, sinceTs)
+	}
+	metaSQL += ` ORDER BY createdAt,primaryKey`
+	meta, err := s.db.QueryContext(ctx, metaSQL, metaArgs...)
 	if err != nil {
 		return err
 	}
@@ -167,7 +177,14 @@ func scanItems(ctx context.Context, s *chatStore, uid string, progress func(stri
 		return e
 	}
 
-	rows, e := s.db.QueryContext(ctx, `SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0) FROM `+source+` m ORDER BY m.createdAt,m.primaryKey`)
+	msgSQL := `SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0) FROM ` + source + ` m`
+	var msgArgs []any
+	if sinceTs > 0 {
+		msgSQL += ` WHERE coalesce(m.createdAt,0)>=?`
+		msgArgs = append(msgArgs, sinceTs)
+	}
+	msgSQL += ` ORDER BY m.createdAt,m.primaryKey`
+	rows, e := s.db.QueryContext(ctx, msgSQL, msgArgs...)
 	if e != nil {
 		return e
 	}
@@ -260,22 +277,56 @@ func scanItems(ctx context.Context, s *chatStore, uid string, progress func(stri
 }
 
 func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies map[string]string) error {
-	ids, err := s.db.QueryContext(ctx, "SELECT cid,mid,primaryKey FROM "+source+" WHERE mid IS NOT NULL ORDER BY createdAt,primaryKey")
-	if err != nil {
-		return err
+	// 仅按被引用的 mid 分批回查，避免每次增量同步都全表扫描所有历史消息。
+	mids := make([]string, 0, len(replies))
+	seenMid := make(map[string]struct{}, len(replies))
+	for k := range replies {
+		if i := strings.IndexByte(k, 0); i >= 0 && i+1 < len(k) {
+			m := k[i+1:]
+			if _, ok := seenMid[m]; !ok {
+				seenMid[m] = struct{}{}
+				mids = append(mids, m)
+			}
+		}
 	}
-	defer ids.Close()
-	for ids.Next() {
-		var cid, mid, pk string
-		if err = ids.Scan(&cid, &mid, &pk); err != nil {
+	if len(mids) == 0 {
+		return nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(mids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(mids) {
+			end = len(mids)
+		}
+		part := mids[start:end]
+		placeholders := make([]string, len(part))
+		args := make([]any, len(part))
+		for i, m := range part {
+			placeholders[i] = "?"
+			args[i] = m
+		}
+		ids, err := s.db.QueryContext(ctx, "SELECT cid,mid,primaryKey FROM "+source+" WHERE mid IN ("+strings.Join(placeholders, ",")+") ORDER BY createdAt,primaryKey", args...)
+		if err != nil {
 			return err
 		}
-		k := cid + "\x00" + mid
-		if _, ok := replies[k]; ok {
-			replies[k] = cid + ":" + pk
+		for ids.Next() {
+			var cid, mid, pk string
+			if err = ids.Scan(&cid, &mid, &pk); err != nil {
+				ids.Close()
+				return err
+			}
+			k := cid + "\x00" + mid
+			if _, ok := replies[k]; ok {
+				replies[k] = cid + ":" + pk
+			}
+		}
+		err = ids.Err()
+		ids.Close()
+		if err != nil {
+			return err
 		}
 	}
-	return ids.Err()
+	return nil
 }
 
 func loadItemImages(ctx context.Context, s *chatStore, x *item, imageTable bool) error {

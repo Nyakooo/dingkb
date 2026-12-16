@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/base64"
@@ -243,21 +244,7 @@ func sqlGlobalSearch(db *sql.DB, uid, q string, limit int) (globalSearchResult, 
 	if len(senders) > 200 {
 		senders = senders[:200]
 	}
-	senderCond, senderArgs := buildSenderMatchClause("m.sender", pattern, senders)
-	likeSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCond + ` GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
-	likeArgs := append(append([]any{pattern}, senderArgs...), limit)
-	var rows *sql.Rows
-	if utf8.RuneCountInString(q) >= 3 {
-		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-		ftsSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE ` + senderCond + ` OR m.rowid IN (SELECT f.rowid FROM messages_fts f WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
-		ftsArgs := append(append([]any{}, senderArgs...), ftsTerm, pattern, limit)
-		rows, err = db.Query(ftsSQL, ftsArgs...)
-		if err != nil {
-			rows, err = db.Query(likeSQL, likeArgs...)
-		}
-	} else {
-		rows, err = db.Query(likeSQL, likeArgs...)
-	}
+	rows, err := queryGlobalSearchGroups(context.Background(), db, q, pattern, senders, limit)
 	if err != nil {
 		return out, err
 	}
@@ -287,6 +274,201 @@ func sqlGlobalSearch(db *sql.DB, uid, q string, limit int) (globalSearchResult, 
 		}
 	}
 	return out, nil
+}
+
+func queryGlobalSearchGroups(ctx context.Context, db *sql.DB, q, pattern string, senders []string, limit int) (*sql.Rows, error) {
+	senderCondM, senderArgsM := buildSenderMatchClause("m.sender", pattern, senders)
+	likeSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCondM + ` GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+	likeArgs := append(append([]any{pattern}, senderArgsM...), limit)
+	if utf8.RuneCountInString(q) >= 3 {
+		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		senderCondBare, senderArgsBare := buildSenderMatchClause("sender", pattern, senders)
+		ftsSQL := `WITH matched(rid) AS (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? UNION SELECT rowid FROM messages WHERE ` + senderCondBare + `) SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM matched h JOIN messages m ON m.rowid=h.rid JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCondM + ` GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+		ftsArgs := make([]any, 0, 1+len(senderArgsBare)+1+len(senderArgsM)+1)
+		ftsArgs = append(ftsArgs, ftsTerm)
+		ftsArgs = append(ftsArgs, senderArgsBare...)
+		ftsArgs = append(ftsArgs, pattern)
+		ftsArgs = append(ftsArgs, senderArgsM...)
+		ftsArgs = append(ftsArgs, limit)
+		rows, err := db.QueryContext(ctx, ftsSQL, ftsArgs...)
+		if err == nil {
+			return rows, nil
+		}
+	}
+	return db.QueryContext(ctx, likeSQL, likeArgs...)
+}
+
+// queryGlobalSearchFastPreview 快速扫描最新命中的若干条消息，收集前 maxGroups 个不同会话用于首屏瀑布展示。
+func queryGlobalSearchFastPreview(ctx context.Context, db *sql.DB, uid, q, pattern string, senders []string, keys map[string]bool, maxGroups int) ([]globalSearchGroup, error) {
+	if maxGroups < 1 {
+		maxGroups = 5
+	}
+	senderCondM, senderArgsM := buildSenderMatchClause("m.sender", pattern, senders)
+	var rows *sql.Rows
+	var err error
+	const scanCap = 120
+	if utf8.RuneCountInString(q) >= 3 {
+		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		senderCondBare, senderArgsBare := buildSenderMatchClause("sender", pattern, senders)
+		ftsSQL := `WITH matched(rid) AS (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? UNION SELECT rowid FROM messages WHERE ` + senderCondBare + `) SELECT m.conversation_id,c.name,c.kind,m.key,m.sender,m.timestamp,m.body FROM matched h JOIN messages m ON m.rowid=h.rid JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCondM + ` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`
+		ftsArgs := make([]any, 0, 1+len(senderArgsBare)+1+len(senderArgsM)+1)
+		ftsArgs = append(ftsArgs, ftsTerm)
+		ftsArgs = append(ftsArgs, senderArgsBare...)
+		ftsArgs = append(ftsArgs, pattern)
+		ftsArgs = append(ftsArgs, senderArgsM...)
+		ftsArgs = append(ftsArgs, scanCap)
+		rows, err = db.QueryContext(ctx, ftsSQL, ftsArgs...)
+	}
+	if rows == nil {
+		// 使用 messages_time(timestamp DESC) 顺序扫描最新消息，一旦凑满 maxGroups 个会话立即中止，避免扫全库。
+		likeSQL := `SELECT m.conversation_id,c.name,c.kind,m.key,m.sender,m.timestamp,m.body FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCondM + ` ORDER BY m.timestamp DESC,m.key DESC LIMIT ?`
+		likeArgs := append(append([]any{pattern}, senderArgsM...), scanCap)
+		rows, err = db.QueryContext(ctx, likeSQL, likeArgs...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]globalSearchGroup, 0, maxGroups)
+	seen := make(map[string]int, maxGroups)
+	for rows.Next() {
+		var cid, cname, ckind, key, sender, body string
+		var ts int64
+		if err = rows.Scan(&cid, &cname, &ckind, &key, &sender, &ts, &body); err != nil {
+			return out, err
+		}
+		if idx, ok := seen[cid]; ok {
+			out[idx].MatchCount++
+			continue
+		}
+		if len(out) >= maxGroups {
+			break
+		}
+		seen[cid] = len(out)
+		out = append(out, globalSearchGroup{
+			ConversationID:   cid,
+			ConversationName: cname,
+			ConversationKind: ckind,
+			AvatarID:         conversationAvatarID(ckind, cid, uid, keys),
+			MatchCount:       1,
+			LatestTimestamp:  ts,
+			FirstKey:         key,
+			FirstSender:      sender,
+			FirstSnippet:     snippetAround(body, q),
+		})
+	}
+	return out, rows.Err()
+}
+
+func streamGlobalSearch(w http.ResponseWriter, r *http.Request, db *sql.DB, uid string) {
+	ctx := r.Context()
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher, _ := w.(http.Flusher)
+	enc := json.NewEncoder(w)
+	send := func(v any) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if enc.Encode(v) != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+	if q == "" {
+		send(map[string]any{"type": "done"})
+		return
+	}
+
+	// 第 1 波（毫秒级）：优先输出匹配的群组与人名会话。
+	if convs, err := sqlConversations(db, uid, q); err == nil {
+		if len(convs) > 12 {
+			convs = convs[:12]
+		}
+		if !send(map[string]any{"type": "conversations", "items": convs}) {
+			return
+		}
+	}
+
+	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	senders, err := matchedSenderNames(db, q)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if len(senders) > 200 {
+		senders = senders[:200]
+	}
+	keys := loadAvatarKeys(db)
+
+	// 第 2 波（首屏瀑布）：先快速返回最新命中的前 5 个聊天记录会话，避免用户干等全库统计。
+	previewByID := map[string]globalSearchGroup{}
+	if preview, err := queryGlobalSearchFastPreview(ctx, db, uid, q, pattern, senders, keys, 5); err == nil && len(preview) > 0 {
+		for _, g := range preview {
+			previewByID[g.ConversationID] = g
+		}
+		if !send(map[string]any{"type": "groups", "phase": "fast", "items": preview}) {
+			return
+		}
+	}
+
+	// 第 3 波（持续累加）：全量聚合剩余会话与精确条数，先关闭结果集再分批补齐单条摘要并流式推送，避免单连接池死锁。
+	rows, err := queryGlobalSearchGroups(ctx, db, q, pattern, senders, limit)
+	if err != nil {
+		send(map[string]any{"type": "done"})
+		return
+	}
+	allGroups := make([]globalSearchGroup, 0, limit)
+	for rows.Next() {
+		if ctx.Err() != nil {
+			rows.Close()
+			return
+		}
+		var g globalSearchGroup
+		if err = rows.Scan(&g.ConversationID, &g.ConversationName, &g.ConversationKind, &g.MatchCount, &g.LatestTimestamp); err != nil {
+			break
+		}
+		g.AvatarID = conversationAvatarID(g.ConversationKind, g.ConversationID, uid, keys)
+		allGroups = append(allGroups, g)
+	}
+	rows.Close()
+
+	const batchSize = 5
+	for start := 0; start < len(allGroups); start += batchSize {
+		if ctx.Err() != nil {
+			return
+		}
+		end := start + batchSize
+		if end > len(allGroups) {
+			end = len(allGroups)
+		}
+		batch := allGroups[start:end]
+		for i := range batch {
+			if batch[i].MatchCount == 1 {
+				if prev, ok := previewByID[batch[i].ConversationID]; ok && prev.FirstKey != "" {
+					batch[i].FirstKey = prev.FirstKey
+					batch[i].FirstSender = prev.FirstSender
+					batch[i].FirstSnippet = prev.FirstSnippet
+				} else if msgs, merr := sqlGlobalSearchConversationMessages(db, batch[i].ConversationID, q, 1); merr == nil && len(msgs) > 0 {
+					batch[i].FirstKey = msgs[0].Key
+					batch[i].FirstSender = msgs[0].Sender
+					batch[i].FirstSnippet = msgs[0].Snippet
+				}
+			}
+		}
+		if !send(map[string]any{"type": "groups", "phase": "full", "items": batch}) {
+			return
+		}
+	}
+	send(map[string]any{"type": "done"})
 }
 
 func sqlGlobalSearchConversationMessages(db *sql.DB, convID, q string, limit int) ([]globalSearchMessage, error) {
@@ -649,6 +831,9 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("/api/global-search/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamGlobalSearch(w, r, db, uid)
 	})
 	mux.HandleFunc("/api/global-search/messages", func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))

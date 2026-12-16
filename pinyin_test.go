@@ -1,6 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +98,78 @@ func TestPinyinSearchConversationsAndGlobal(t *testing.T) {
 	}
 	if len(detail) != 1 || detail[0].Key != "m2" || detail[0].Sender != "张三" {
 		t.Fatalf("全局搜索会话详情拼音匹配发送人异常: %+v", detail)
+	}
+}
+
+func TestGlobalSearchStreamWaterfall(t *testing.T) {
+	root := t.TempDir()
+	db, err := openStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for i := 1; i <= 8; i++ {
+		cid := fmt.Sprintf("g%d", i)
+		cname := fmt.Sprintf("示例项目群%d", i)
+		ts := int64(1733014800000 + i*60000)
+		if _, err = db.Exec(`INSERT INTO conversations(id,name,kind,latest) VALUES(?,?,'群聊',?)`, cid, cname, ts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type) VALUES(?,?,'张三','100000002',?,'项目研发进度同步',1)`, fmt.Sprintf("m%d", i), cid, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootFS.Close()
+	h := webHandlerWithToken(rootFS, db, "100000001", "tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:52745/api/global-search/stream?q=%E9%A1%B9%E7%9B%AE&limit=50", nil))
+	if rec.Code != 200 {
+		t.Fatalf("stream status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	var gotConv, gotFast, gotFull, gotDone bool
+	fastCount := 0
+	fullIDs := map[string]bool{}
+	for _, line := range lines {
+		var ev struct {
+			Type  string              `json:"type"`
+			Phase string              `json:"phase"`
+			Items []globalSearchGroup `json:"items"`
+		}
+		if err = json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid ndjson line %q: %v", line, err)
+		}
+		switch ev.Type {
+		case "conversations":
+			gotConv = true
+		case "groups":
+			if ev.Phase == "fast" {
+				gotFast = true
+				fastCount = len(ev.Items)
+			} else if ev.Phase == "full" {
+				gotFull = true
+				for _, g := range ev.Items {
+					fullIDs[g.ConversationID] = true
+				}
+			}
+		case "done":
+			gotDone = true
+		}
+	}
+	if !gotConv || !gotFast || !gotFull || !gotDone {
+		t.Fatalf("瀑布流事件不完整: conv=%v fast=%v full=%v done=%v", gotConv, gotFast, gotFull, gotDone)
+	}
+	if fastCount != 5 {
+		t.Fatalf("首屏快速预览应返回 5 个会话，实际=%d", fastCount)
+	}
+	if len(fullIDs) != 8 {
+		t.Fatalf("全量流应累加全部 8 个会话，实际=%d", len(fullIDs))
 	}
 }

@@ -112,3 +112,28 @@ func TestSyncEditedFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncIncrementalSkipsOldHistory(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	// 初始有 1 条 10 天前的旧消息和 1 条当前消息。
+	const tenDaysMs int64 = 10 * 24 * 3600 * 1000
+	changeSource(t, s, `UPDATE tbmsg_000 SET createdAt=1733014800000 WHERE primaryKey=1;
+		INSERT INTO tbmsg_000 VALUES (2,102,'chat',7,1,'{"text":"最新消息"}','','',1733014800000+864000000,0)`)
+	runSync(t, c, s, 2)
+
+	// 往后新增 1 条消息；增量同步应只增量扫描 3 天窗口内消息并写入新增的 1 条，且保留历史消息不丢失。
+	changeSource(t, s, `INSERT INTO tbmsg_000 VALUES (3,103,'chat',7,1,'{"text":"增量新消息"}','','',1733014800000+864001000,0)`)
+	_ = tenDaysMs
+	runSync(t, c, s, 1)
+
+	db, err := openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var total int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&total); err != nil || total != 3 {
+		t.Fatalf("增量同步后总消息数应为 3，实际=%d err=%v", total, err)
+	}
+}
