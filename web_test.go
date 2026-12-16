@@ -512,3 +512,25 @@ func TestWebStaticAssetsServed(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationOrderByPreviewTime(t *testing.T) {
+	db, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		`INSERT INTO conversations(id,name,kind,latest) VALUES('a','team A','group',9000),('b','team B','group',1000),('c','team C','group',9999)`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body) VALUES('1','a','A',2000,'old'),('2','b','B',3000,'new')`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{"", "team"} {
+		got, err := sqlConversations(db, "", q)
+		if err != nil || len(got) != 3 || got[0].ID != "b" || got[1].ID != "a" || got[2].Latest != "" {
+			t.Fatalf("query %q: %+v, %v", q, got, err)
+		}
+	}
+}

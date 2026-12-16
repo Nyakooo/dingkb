@@ -107,12 +107,12 @@ func conversationAvatarID(kind, id, uid string, keys map[string]bool) string {
 
 func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	q = strings.TrimSpace(q)
-	baseSelect := `SELECT c.id,c.name,c.kind,c.latest,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1)`
-	query := baseSelect + ` ORDER BY c.latest DESC,c.id`
+	baseSelect := `SELECT c.id,c.name,c.kind,coalesce(l.timestamp,0) AS message_time,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1)`
+	query := baseSelect + ` ORDER BY message_time DESC,c.id`
 	var args []any
 	if q != "" {
 		pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' ORDER BY c.latest DESC,c.id`
+		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' ORDER BY message_time DESC,c.id`
 		args = []any{pattern}
 	}
 	rows, e := db.Query(query, args...)
