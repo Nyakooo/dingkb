@@ -447,7 +447,7 @@ mark.hl { background: var(--hl-bg); color: var(--hl-text); border-radius: 3px; p
 .lightbox { position: fixed; inset: 0; z-index: 1000; background: rgba(9,9,11,.84); backdrop-filter: blur(4px); overflow: hidden; overscroll-behavior: contain; cursor: zoom-out; }
 .lightbox[hidden] { display: none; }
 .lightbox-inner { position: absolute; inset: 38px 12px 76px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.lightbox img { flex: none; max-width: none; max-height: none; user-select: none; touch-action: none; border-radius: 5px; box-shadow: 0 12px 36px #0006; background: var(--bg-surface); }
+.lightbox img { flex: none; max-width: none; max-height: none; user-select: none; -webkit-user-drag: none; touch-action: none; border-radius: 5px; box-shadow: 0 12px 36px #0006; background: var(--bg-surface); }
 .lightbox img:active { cursor: grabbing !important; }
 .image-tools { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; padding: 5px; background: #222329f5; border: 1px solid #ffffff26; border-radius: 14px; box-shadow: 0 4px 18px #0005; cursor: default; }
 .image-tools button { height: 34px; min-width: min(38px, 12vw); padding: 0 5px; border: none; border-radius: 9px; color: #f4f4f5; background: transparent; font: 20px/1 system-ui; cursor: pointer; white-space: nowrap; }

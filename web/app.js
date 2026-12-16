@@ -172,9 +172,10 @@ function showLightbox() {
     const img = lightboxImg = el('img');
     img.alt = '图片预览';
     img.draggable = false;
+    img.setAttribute('draggable', 'false');
     img.title = '滚轮缩放，拖动平移，双击切换原图与适应窗口';
     lightboxHint = el('div', 'lightbox-hint', '图片加载中…');
-    let scale = 1, angle = 0, x = 0, y = 0, drag = null, fitted = true;
+    let scale = 1, angle = 0, x = 0, y = 0, drag = null, fitted = true, suppressCloseUntil = 0;
     function control(text, label, action) {
       const button = el('button', '', text);
       button.type = 'button';
@@ -242,20 +243,37 @@ function showLightbox() {
       e.preventDefault();
       if (e.deltaY) zoom(scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e);
     }, {passive:false});
+    img.addEventListener('dragstart', e => e.preventDefault());
     img.addEventListener('dblclick', e => fitted ? zoom(scale === 1 ? 2 : 1, e) : fit());
     img.addEventListener('pointerdown', e => {
       if (e.button !== 0 || !e.isPrimary) return;
-      drag = {id:e.pointerId, left:e.clientX-x, top:e.clientY-y};
-      img.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      drag = { id: e.pointerId, left: e.clientX - x, top: e.clientY - y, startX: e.clientX, startY: e.clientY, moved: false };
+      try { img.setPointerCapture(e.pointerId); } catch {}
     });
-    img.addEventListener('pointermove', e => {
-      if (drag?.id !== e.pointerId) return;
+    window.addEventListener('pointermove', e => {
+      if (!drag || drag.id !== e.pointerId) return;
+      e.preventDefault();
+      if (!drag.moved && (Math.abs(e.clientX - drag.startX) > 3 || Math.abs(e.clientY - drag.startY) > 3)) {
+        drag.moved = true;
+      }
       x = e.clientX - drag.left;
       y = e.clientY - drag.top;
       draw();
     });
+    const endDrag = e => {
+      if (!drag || (e && drag.id !== e.pointerId)) return;
+      const wasMoved = drag.moved;
+      const pid = drag.id;
+      drag = null;
+      try { if (img.hasPointerCapture && img.hasPointerCapture(pid)) img.releasePointerCapture(pid); } catch {}
+      if (wasMoved) suppressCloseUntil = Date.now() + 180;
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
     img.addEventListener('lostpointercapture', () => { drag = null; });
     lightbox.addEventListener('click', e => {
+      if (Date.now() < suppressCloseUntil) return;
       if (e.target === stage || e.target === lightbox) closeLightbox();
     });
     document.addEventListener('keydown', e => {
