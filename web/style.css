@@ -817,7 +817,7 @@ mark.hl-flash {
 .btn kbd { font: inherit; font-size: 10px; margin-left: 6px; padding: 0 4px; border: 1px solid var(--border-control); background: var(--bg-kbd); border-radius: 3px; color: var(--text-secondary); font-weight: 600; }
 .btn.primary kbd { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.35); color: #fff; }
 
-.phases { margin-top: 14px; border-top: 1px solid var(--border-subtle); padding-top: 12px; display: flex; flex-direction: column; gap: 7px; max-height: 210px; overflow-y: auto; padding-right: 4px; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.phases { margin-top: 14px; border-top: 1px solid var(--border-subtle); padding: 12px 4px 4px 0; display: flex; flex-direction: column; gap: 7px; max-height: 280px; overflow-y: auto; position: relative; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 .phases:empty { display: none; margin: 0; padding: 0; border: 0; }
 .phase { display: grid; grid-template-columns: 15px minmax(0, 1fr) auto; gap: 7px; align-items: center; font-size: 12px; color: var(--text-secondary); }
 .phase-icon { font-size: 11px; line-height: 1; }

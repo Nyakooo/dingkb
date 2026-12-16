@@ -180,9 +180,9 @@ func formatPhaseLines(s status) []string {
 		switch {
 		case p.Done:
 			icon, style = "✓", tuiGreenStyle
-		case last && (s.Phase == "同步失败" || s.Phase == "已停止"):
+		case s.Phase == "同步失败" || s.Phase == "已停止":
 			icon, style = "✗", tuiRedStyle
-		case last && s.Syncing:
+		case s.Syncing:
 			icon, style = "●", tuiYellowStyle
 		}
 		detail := phaseDetail(p, s, last)

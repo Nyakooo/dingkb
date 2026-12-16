@@ -940,16 +940,21 @@
   }
   function renderPhases(s) {
     const box = $('#admin-phases'); if (!box) return;
+    const prevCount = box.dataset.phaseCount || '';
+    const prevScrollTop = box.scrollTop;
+    const wasAtBottom = prevCount === '' || (box.scrollHeight - box.scrollTop - box.clientHeight <= 24);
     box.replaceChildren();
     if (!s.phases || !s.phases.length) {
+      box.dataset.phaseCount = '0';
       if (s.phase) box.append(el('div', 'phase current', s.phase));
       return;
     }
+    const active = !!(s.syncing || s.compressing);
+    let currentRow = null;
     s.phases.forEach((p, i) => {
       const last = i === s.phases.length - 1;
-      const active = s.syncing || s.compressing;
-      const failed = last && (s.phase === '同步失败' || s.phase === '压缩失败' || s.phase === '已停止');
-      const current = last && active && !p.done;
+      const failed = !p.done && (s.phase === '同步失败' || s.phase === '压缩失败' || s.phase === '已停止');
+      const current = active && !p.done;
       const row = el('div', 'phase ' + (p.done ? 'done' : failed ? 'failed' : current ? 'current' : ''));
       row.append(el('span', 'phase-icon', p.done ? '✓' : failed ? '✗' : current ? '●' : '○'), el('span', 'phase-name', p.name));
       let detail = '';
@@ -960,12 +965,34 @@
       if (p.done && p.duration_ms) detail += ` · ${(p.duration_ms / 1000).toFixed(1)}s`;
       row.append(el('span', 'phase-detail', detail));
       box.append(row);
+      if (current) currentRow = row;
       if (current && p.total > 0) {
         const bar = el('div', 'phase-bar'), fill = el('i');
         fill.style.width = Math.min(100, Math.round(p.completed * 100 / p.total)) + '%';
         bar.append(fill); box.append(bar);
       }
+      if (last && !active && (s.phase === '同步完成' || s.phase === '压缩完成')) {
+        const doneRow = el('div', 'phase done');
+        const summary = s.phase === '同步完成' ? `新增 ${Number(s.count) || 0} 条` : '已完成';
+        doneRow.append(el('span', 'phase-icon', '✓'), el('span', 'phase-name', s.phase), el('span', 'phase-detail', summary));
+        box.append(doneRow);
+      }
     });
+    const nextCount = String(s.phases.length) + ':' + (s.phase || '');
+    const changed = prevCount !== nextCount;
+    box.dataset.phaseCount = nextCount;
+    if (wasAtBottom || changed) {
+      if (currentRow && active) {
+        const top = currentRow.offsetTop;
+        const bottom = top + currentRow.offsetHeight + 16;
+        if (bottom > box.clientHeight) box.scrollTop = bottom - box.clientHeight;
+        else box.scrollTop = box.scrollHeight;
+      } else {
+        box.scrollTop = box.scrollHeight;
+      }
+    } else {
+      box.scrollTop = prevScrollTop;
+    }
   }
   function fillForm(c) {
     const f = $('#admin-form'); if (!f) return;

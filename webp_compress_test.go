@@ -245,6 +245,33 @@ func TestCompressAssetsWithModeUpdatesPathAndNoReencode(t *testing.T) {
 	if again.Total != 0 {
 		t.Fatalf("已有损图片不应被再次处理: %+v", again)
 	}
+
+	// 验证文字截图在 smart 模式下走无损后，再次执行 smart 不得重复扫描（Total 必须为 0）。
+	var shotBuf bytes.Buffer
+	if err = png.Encode(&shotBuf, makeTestScreenshot(400, 300)); err != nil {
+		t.Fatal(err)
+	}
+	shotPath := filepath.Join(rootDir, "attachments", "s1.png")
+	if err = os.WriteFile(shotPath, shotBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO assets(id,message_key,name,local_path,kind) VALUES('s1','m1','s1.png','attachments/s1.png','image')`); err != nil {
+		t.Fatal(err)
+	}
+	firstShot, err := compressAssetsWithMode(context.Background(), db, rootDir, "assets", compressModeSmart, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstShot.Total != 1 {
+		t.Fatalf("首次应处理 1 张截图: %+v", firstShot)
+	}
+	secondShot, err := compressAssetsWithMode(context.Background(), db, rootDir, "assets", compressModeSmart, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondShot.Total != 0 {
+		t.Fatalf("同模式二次压缩不应重复扫出已无损压缩的截图: %+v", secondShot)
+	}
 }
 
 func TestSyncPreservesCompressedWebPAvatar(t *testing.T) {

@@ -22,7 +22,15 @@ const (
 
 	// 有损压缩至少节省 15% 体积才替换原图。
 	lossyMinSaveRatio = 0.15
+	// 限制单张待解码压缩图片的最大像素数（2500 万像素），避免超大拼接图撑爆内存。
+	maxCompressPixels = 25_000_000
+	// 超过 300 万像素的大图串行进入编解码，防止多路同时把编码器池撑大到数 GB。
+	largeImagePixelThreshold = 3_000_000
+	// 批量压缩期间设置 Go 运行时软内存上限（512 MiB），促使 GC 及时回收并归还系统内存。
+	compressMemoryLimitBytes = 512 << 20
 )
+
+var largeImageSem = make(chan struct{}, 1)
 
 type imageKind int
 
@@ -296,11 +304,28 @@ func selectLossyTarget(target, mode string) (lossyTarget, bool) {
 
 func encodeWebP(img image.Image, lossless bool, quality float32) ([]byte, error) {
 	var buf bytes.Buffer
-	opts := &webp.Options{Lossless: lossless, Quality: quality}
+	method := 3
+	if lossless {
+		// VP8L 下 Quality=75、Method=1 仍是 100% 比特级无损，但比 Quality=100、Method=4 快约 2 倍且显著降低内存占用。
+		quality = 75
+		method = 1
+	}
+	opts := &webp.Options{Lossless: lossless, Quality: quality, Method: method}
 	if err := webp.Encode(&buf, img, opts); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func losslessStatusForMode(mode string) string {
+	switch normalizeCompressMode(mode) {
+	case compressModeSmart:
+		return "lossless-smart"
+	case compressModeExtreme:
+		return "lossless-extreme"
+	default:
+		return "lossless"
+	}
 }
 
 // compressImageBytes 按资源类别和模式执行统一图片压缩（PNG/JPEG/WebP），内置内容识别与 SSIM 质量门禁。
@@ -327,6 +352,20 @@ func compressImageBytes(input []byte, ext, target, mode string, progress func(in
 		if f, err := webp.GetFeatures(bytes.NewReader(input)); err == nil && f != nil && f.Format == "lossy" {
 			p(100)
 			return imageCompressOutcome{Status: skipStatus}, nil
+		}
+	}
+
+	// 先读文件头检查尺寸，超过 WebP 尺寸上限或 2500 万像素直接跳过，不把整张超大图解码进内存。
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(input))
+	if cfgErr == nil {
+		pixels := int64(cfg.Width) * int64(cfg.Height)
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > webp.MaxDimension || cfg.Height > webp.MaxDimension || pixels > maxCompressPixels {
+			p(100)
+			return imageCompressOutcome{Status: skipStatus}, nil
+		}
+		if pixels > largeImagePixelThreshold {
+			largeImageSem <- struct{}{}
+			defer func() { <-largeImageSem }()
 		}
 	}
 
@@ -390,30 +429,29 @@ func compressImageBytes(input []byte, ext, target, mode string, progress func(in
 		// 有损质量或收益不达标，回退到无损尝试。
 	}
 
-	// 无损路径：对 PNG 比较 WebP 无损与 PNG 无损重压，取更小者；对非 PNG 仅尝试 WebP 无损。
+	// 无损路径：优先尝试快速 WebP 无损；仅当 PNG 未被 WebP 明显缩小（<5%）时再回退 PNG 无损重压，避免每张图重复双编码。
 	var bestData []byte
 	bestExt := ""
 	bestSize := origSize
 
-	if ext == ".png" {
+	// JPEG 转 WebP 无损通常会变大；本身已是无损 WebP 的图形也无需重复 VP8L 重编码。
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".webp" {
+		p(55)
+		if webpOut, err := encodeWebP(img, true, 75); err == nil && int64(len(webpOut)) < bestSize {
+			bestData = webpOut
+			bestExt = ".webp"
+			bestSize = int64(len(webpOut))
+		}
+	}
+
+	if ext == ".png" && (bestData == nil || float64(origSize-bestSize) < float64(origSize)*0.05) {
+		p(72)
 		if pngOut, ok := optimizePNGBytesProgress(input, func(sub int) {
-			p(35 + sub*35/100)
+			p(72 + sub*25/100)
 		}); ok && int64(len(pngOut)) < bestSize {
 			bestData = pngOut
 			bestExt = ".png"
 			bestSize = int64(len(pngOut))
-		}
-		p(72)
-	} else {
-		p(55)
-	}
-
-	// JPEG 在无损模式下转 WebP 无损通常会显著变大，跳过无效尝试。
-	if ext != ".jpg" && ext != ".jpeg" {
-		if webpOut, err := encodeWebP(img, true, 100); err == nil && int64(len(webpOut)) < bestSize {
-			bestData = webpOut
-			bestExt = ".webp"
-			bestSize = int64(len(webpOut))
 		}
 	}
 	p(100)
@@ -423,7 +461,7 @@ func compressImageBytes(input []byte, ext, target, mode string, progress func(in
 			Data:       bestData,
 			Ext:        bestExt,
 			SavedBytes: origSize - bestSize,
-			Status:     "lossless",
+			Status:     losslessStatusForMode(mode),
 			Replaced:   true,
 			Lossy:      false,
 		}, nil

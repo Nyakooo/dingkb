@@ -54,34 +54,71 @@ type status struct {
 	WebURL          string           `json:"web_url,omitempty"`
 }
 
-// phaseTracker 记录一次同步中各阶段的顺序、完成状态与耗时。
+// phaseTracker 记录一次同步中各阶段的顺序、完成状态与耗时（同名阶段跨批次复用同一行，不产生重复日志）。
 type phaseTracker struct {
-	phases []phaseStatus
-	start  time.Time
+	phases    []phaseStatus
+	bases     []phaseBatchBase
+	activeIdx int
+	hasActive bool
+	start     time.Time
+}
+
+type phaseBatchBase struct {
+	completed int
+	total     int
 }
 
 func (t *phaseTracker) update(name string, completed, total int) {
 	now := time.Now()
-	if n := len(t.phases); n == 0 || t.phases[n-1].Name != name {
-		if n > 0 && !t.phases[n-1].Done {
-			t.phases[n-1].Done = true
-			t.phases[n-1].DurationMs = now.Sub(t.start).Milliseconds()
+	if !t.hasActive || t.activeIdx < 0 || t.activeIdx >= len(t.phases) || t.phases[t.activeIdx].Name != name {
+		if t.hasActive && t.activeIdx >= 0 && t.activeIdx < len(t.phases) && !t.phases[t.activeIdx].Done {
+			t.phases[t.activeIdx].Done = true
+			t.phases[t.activeIdx].DurationMs += now.Sub(t.start).Milliseconds()
 		}
-		t.phases = append(t.phases, phaseStatus{Name: name})
+		idx := -1
+		for i := range t.phases {
+			if t.phases[i].Name == name {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			idx = len(t.phases)
+			t.phases = append(t.phases, phaseStatus{Name: name})
+			t.bases = append(t.bases, phaseBatchBase{})
+		} else {
+			t.phases[idx].Done = false
+			// 同名阶段开启新批次（如分批写入 SQLite 时新一轮从 0 开始）则累加到既有总数，避免进度倒退。
+			if total > 0 && t.phases[idx].Total > 0 && completed == 0 {
+				t.bases[idx].completed = t.phases[idx].Completed
+				t.bases[idx].total = t.phases[idx].Total
+			}
+		}
+		t.activeIdx = idx
+		t.hasActive = true
 		t.start = now
 	}
-	p := &t.phases[len(t.phases)-1]
-	if completed >= p.Completed {
+	p := &t.phases[t.activeIdx]
+	base := t.bases[t.activeIdx]
+	if total > 0 {
+		nextCompleted := base.completed + completed
+		nextTotal := base.total + total
+		if nextCompleted >= p.Completed {
+			p.Completed = nextCompleted
+		}
+		p.Total = nextTotal
+	} else if completed >= p.Completed {
 		p.Completed = completed
+		p.Total = 0
 	}
-	p.Total = total
 }
 
 func (t *phaseTracker) finish() {
-	if n := len(t.phases); n > 0 && !t.phases[n-1].Done {
-		t.phases[n-1].Done = true
-		t.phases[n-1].DurationMs = time.Since(t.start).Milliseconds()
+	if t.hasActive && t.activeIdx >= 0 && t.activeIdx < len(t.phases) && !t.phases[t.activeIdx].Done {
+		t.phases[t.activeIdx].Done = true
+		t.phases[t.activeIdx].DurationMs += time.Since(t.start).Milliseconds()
 	}
+	t.hasActive = false
 }
 
 func callWorker(action string) error {

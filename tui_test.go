@@ -118,6 +118,30 @@ func TestPhaseTrackerKeepsAllStages(t *testing.T) {
 		t.Fatalf("最后阶段未标记完成: %+v", tr.phases[2])
 	}
 }
+func TestPhaseTrackerDeduplicatesBatchedStages(t *testing.T) {
+	var tr phaseTracker
+	// 模拟分批同步：扫描与写入交替触发，中途穿插一次缓存扫描。
+	tr.update("扫描聊天记录", 500, 0)
+	tr.update("写入 SQLite", 0, 500)
+	tr.update("扫描本机资源缓存", 0, 0)
+	tr.update("写入 SQLite", 500, 500)
+	tr.update("扫描聊天记录", 800, 0)
+	tr.update("写入 SQLite", 0, 300)
+	tr.update("写入 SQLite", 300, 300)
+	tr.finish()
+	if len(tr.phases) != 3 {
+		t.Fatalf("同名阶段不应重复追加: phases=%+v", tr.phases)
+	}
+	if tr.phases[0].Name != "扫描聊天记录" || tr.phases[0].Completed != 800 || !tr.phases[0].Done {
+		t.Fatalf("扫描阶段聚合异常: %+v", tr.phases[0])
+	}
+	if tr.phases[1].Name != "写入 SQLite" || tr.phases[1].Completed != 800 || tr.phases[1].Total != 800 || !tr.phases[1].Done {
+		t.Fatalf("写入阶段跨批次累加异常: %+v", tr.phases[1])
+	}
+	if tr.phases[2].Name != "扫描本机资源缓存" || !tr.phases[2].Done {
+		t.Fatalf("缓存扫描阶段状态异常: %+v", tr.phases[2])
+	}
+}
 func TestFormatPhaseLines(t *testing.T) {
 	s := status{Syncing: true, Phase: "生成缩略图", Phases: []phaseStatus{
 		{Name: "写入 SQLite", Completed: 4, Total: 4, Done: true, DurationMs: 1200},

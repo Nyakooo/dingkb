@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,7 +93,7 @@ func optStatusFilterForMode(mode string) string {
 		return `opt_status IN ('','done','skip','done-v2','skip-v2','lossless','skip-lossless')`
 	case compressModeExtreme:
 		// 已经有损编码过的图片（lossy-smart / lossy-extreme）永不重复编码。
-		return `opt_status IN ('','done','skip','done-v2','skip-v2','lossless','skip-lossless','skip-smart')`
+		return `opt_status IN ('','done','skip','done-v2','skip-v2','lossless','skip-lossless','lossless-smart','skip-smart')`
 	default:
 		return `opt_status IN ('','done','skip')`
 	}
@@ -272,7 +274,10 @@ func compressTableMode(ctx context.Context, db *sql.DB, root string, src compres
 				}
 				slots[w].percent.Store(100)
 				slots[w].completed.Add(1)
-				done.Add(1)
+				if n := done.Add(1); n%64 == 0 {
+					// 定期把已释放页归还操作系统，避免大批量压缩期间 Windows 工作集持续爬升。
+					debug.FreeOSMemory()
+				}
 				report()
 			}
 		}()
@@ -295,6 +300,14 @@ type compressRequest struct {
 
 // runCompression 在后台进程中执行一次批量压缩，并把进度写入共享状态。
 func runCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, req compressRequest) {
+	// 批量压缩期间启用软内存上限，并在结束后主动清理 sync.Pool 与归还系统内存，防止内存持续堆积。
+	prevLimit := debug.SetMemoryLimit(compressMemoryLimitBytes)
+	defer func() {
+		debug.SetMemoryLimit(prevLimit)
+		runtime.GC()
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
 	mode := normalizeCompressMode(req.mode)
 	mu.Lock()
 	st.Compressing = true
