@@ -2,7 +2,7 @@
 (() => {
   const $ = s => document.querySelector(s);
   const panel = $('#admin'), content = $('#content'), title = $('#title'), footer = $('.main-footer'), btn = $('#admin-btn');
-  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, serviceInfo = null, tokenVisible = false, serviceSubTab = 'overview', serviceDocId = 'mcp', serviceDocView = 'preview', wasCompressing = false, compressActive = false;
+  let open = false, poll = 0, busy = false, loaded = false, prevTitle = '选择一个会话', adminStatusCache = {}, serviceInfo = null, tokenVisible = false, serviceSubTab = 'overview', serviceDocId = 'mcp', serviceDocView = 'preview', compressMode = 'smart', wasCompressing = false, compressActive = false;
   let switchTab = () => {};
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n };
   const typingTarget = t => !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
@@ -56,12 +56,49 @@
       a.remove();
     });
     resHead.append(resTitle, backupBtn);
+    const modeBar = el('div', 'compress-mode-bar');
+    const modeGroup = el('div', 'compress-modes');
+    modeGroup.setAttribute('role', 'radiogroup');
+    modeGroup.setAttribute('aria-label', '压缩模式');
+    const modeOptions = [
+      ['lossless', '无损压缩', 'PNG / WebP 无损，重要资料归档'],
+      ['smart', '智能压缩（推荐）', '截图无损保文字，照片 WebP Q90 + SSIM 质量门禁'],
+      ['extreme', '极致压缩', '截图无损，照片 WebP Q80 + 清晰度检测'],
+    ];
+    const modeDesc = el('div', 'compress-mode-desc', modeOptions[1][2]);
+    const syncModeButtons = () => {
+      for (const btn of modeGroup.children) {
+        const active = btn.dataset.mode === compressMode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-checked', String(active));
+      }
+      const cur = modeOptions.find(x => x[0] === compressMode);
+      if (cur) modeDesc.textContent = cur[2] + '（建议压缩前先点击右上角全量备份）';
+    };
+    for (const [id, label, desc] of modeOptions) {
+      const b = el('button', 'compress-mode-btn', label);
+      b.type = 'button';
+      b.dataset.mode = id;
+      b.title = desc;
+      b.setAttribute('role', 'radio');
+      b.addEventListener('click', () => { compressMode = id; syncModeButtons() });
+      modeGroup.append(b);
+    }
+    const compressAllWrap = el('span', 'btn-wrap');
+    const compressAllBtn = el('button', 'btn', '压缩全部');
+    compressAllBtn.type = 'button';
+    compressAllBtn.dataset.action = 'compress';
+    compressAllBtn.addEventListener('click', () => act('compress', ''));
+    compressAllWrap.append(compressAllBtn);
+    modeBar.append(modeGroup, compressAllWrap);
+    syncModeButtons();
+
     const resGrid = el('div', 'resource-grid');
     const diskBlock = el('div', 'resource-block');
     diskBlock.append(el('div', 'resource-label', '静态资源'), Object.assign(el('div', 'disk-stats'), { id: 'disk-stats' }));
     resGrid.append(diskBlock);
     const compressState = el('div', 'compress-state'); compressState.id = 'compress-state';
-    resourceCard.append(resHead, resGrid, compressState);
+    resourceCard.append(resHead, modeBar, modeDesc, resGrid, compressState);
 
     const grid = el('div', 'admin-grid');
 
@@ -812,7 +849,8 @@
       }
       const total = Number(s.total) || 0, done = Number(s.completed) || 0;
       const pct = total ? Math.min(100, Math.round(done * 100 / total)) : 0;
-      top.querySelector('.compress-top-label').textContent = '正在压缩' + label;
+      const modeTag = s.compress_mode ? ` · ${s.compress_mode}` : '';
+      top.querySelector('.compress-top-label').textContent = '正在压缩' + label + modeTag;
       top.querySelector('strong').textContent = total ? `${done}/${total} · ${pct}%` : '准备中…';
       const threads = Array.isArray(s.compress_workers) ? s.compress_workers : [];
       if (threads.length > 1) {
@@ -882,9 +920,10 @@
     box.replaceChildren();
     if (s.phase === '压缩完成') {
       const saved = Number(s.saved_bytes) || 0, totalSaved = Number(s.total_saved) || 0;
+      const modeTag = s.compress_mode ? ` / ${s.compress_mode}` : '';
       box.append(el('div', 'compress-done', s.compress_total
-        ? `上次压缩（${label}）：处理 ${s.compress_total} 张，实际压缩 ${s.compressed || 0} 张，本次节省 ${fmtBytes(saved)}${totalSaved > saved ? `，累计节省 ${fmtBytes(totalSaved)}` : ''}`
-        : `上次压缩（${label}）：没有需要处理的资源`));
+        ? `上次压缩（${label}${modeTag}）：处理 ${s.compress_total} 张，实际压缩 ${s.compressed || 0} 张，本次节省 ${fmtBytes(saved)}${totalSaved > saved ? `，累计节省 ${fmtBytes(totalSaved)}` : ''}`
+        : `上次压缩（${label}${modeTag}）：没有需要处理的资源`));
     } else if (s.phase === '压缩失败') {
       box.append(el('div', 'compress-error', '最近一次压缩失败：' + (s.last_error || '未知错误')));
     } else if (s.phase === '已停止') {
@@ -942,10 +981,12 @@
     busy = true;
     renderStatus(Object.assign({}, adminStatusCache));
     const label = { assets: '原始资源', thumbnails: '缩略图', avatars: '头像' }[target] || '';
-    note(name === 'start' ? '正在启动后台…' : name === 'stop' ? '正在请求停止…' : name === 'compress' ? `已请求压缩${label || '资源'}…` : name === 'compress_stop' ? '正在停止压缩…' : '已请求立即同步');
+    const modeName = { lossless: '无损压缩', smart: '智能压缩', extreme: '极致压缩' }[compressMode] || '智能压缩';
+    note(name === 'start' ? '正在启动后台…' : name === 'stop' ? '正在请求停止…' : name === 'compress' ? `已请求${modeName}（${label || '全部资源'}）…` : name === 'compress_stop' ? '正在停止压缩…' : '已请求立即同步');
     try {
       const body = { action: name };
       if (target) body.target = target;
+      if (name === 'compress') body.mode = compressMode;
       await post('/api/admin/action', body);
       await load(false);
       if (name === 'compress') { switchTab('resource'); setTimeout(() => loadMetrics(true), 2500); setTimeout(() => loadMetrics(true), 6000) }

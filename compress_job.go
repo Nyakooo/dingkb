@@ -20,18 +20,21 @@ type compressSummary struct {
 
 // compressSource 描述一类需要批量压缩的资源文件及其状态记录位置。
 type compressSource struct {
-	target string
-	table  string
-	key    string
-	where  string
-	phase  string
-	label  string
+	target    string
+	table     string
+	key       string
+	where     string
+	whereAll  string
+	phase     string
+	label     string
 }
 
+const imageExtWhere = `(lower(local_path) LIKE '%.png' OR lower(local_path) LIKE '%.jpg' OR lower(local_path) LIKE '%.jpeg' OR lower(local_path) LIKE '%.webp')`
+
 var compressSources = []compressSource{
-	{target: "assets", table: "assets", key: "id", where: `kind='image' AND lower(local_path) LIKE '%.png'`, phase: "压缩原始资源", label: "原始资源"},
-	{target: "thumbnails", table: "thumbnails", key: "asset_id", where: `lower(local_path) LIKE '%.png'`, phase: "压缩缩略图", label: "缩略图"},
-	{target: "avatars", table: "avatars", key: "uid", where: `lower(local_path) LIKE '%.png'`, phase: "压缩头像", label: "头像"},
+	{target: "assets", table: "assets", key: "id", where: `kind='image' AND lower(local_path) LIKE '%.png'`, whereAll: `kind='image' AND ` + imageExtWhere, phase: "压缩原始资源", label: "原始资源"},
+	{target: "thumbnails", table: "thumbnails", key: "asset_id", where: `lower(local_path) LIKE '%.png'`, whereAll: imageExtWhere, phase: "压缩缩略图", label: "缩略图"},
+	{target: "avatars", table: "avatars", key: "uid", where: `lower(local_path) LIKE '%.png'`, whereAll: imageExtWhere, phase: "压缩头像", label: "头像"},
 }
 
 // validCompressTarget 判断目标是否是可单独压缩的资源类别。
@@ -56,6 +59,11 @@ func compressLabel(target string) string {
 
 // compressAssets 批量无损压缩指定类别的 PNG，target 为空时压缩全部类别。
 func compressAssets(ctx context.Context, db *sql.DB, root, target string, progress func(string, int, int, []workerProgress)) (compressSummary, error) {
+	return compressAssetsWithMode(ctx, db, root, target, "", progress)
+}
+
+// compressAssetsWithMode 按模式（lossless / smart / extreme）批量压缩 PNG/JPEG/WebP；mode 为空时保持旧版 PNG 原地无损。
+func compressAssetsWithMode(ctx context.Context, db *sql.DB, root, target, mode string, progress func(string, int, int, []workerProgress)) (compressSummary, error) {
 	var sum compressSummary
 	for _, src := range compressSources {
 		if target != "" && src.target != target {
@@ -64,7 +72,7 @@ func compressAssets(ctx context.Context, db *sql.DB, root, target string, progre
 		if e := ctx.Err(); e != nil {
 			return sum, e
 		}
-		n, e := compressTable(ctx, db, root, src, progress)
+		n, e := compressTableMode(ctx, db, root, src, mode, progress)
 		sum.Total += n.Total
 		sum.Compressed += n.Compressed
 		sum.Saved += n.Saved
@@ -75,13 +83,29 @@ func compressAssets(ctx context.Context, db *sql.DB, root, target string, progre
 	return sum, nil
 }
 
-// compressTable 压缩单类资源中尚未处理过的 PNG，并把结果写回压缩状态。
-// 文件按数量均分给多个 goroutine 并行处理，每个线程的进度单独上报。
-func compressTable(ctx context.Context, db *sql.DB, root string, src compressSource, progress func(string, int, int, []workerProgress)) (compressSummary, error) {
+func optStatusFilterForMode(mode string) string {
+	switch mode {
+	case compressModeLossless:
+		return `opt_status IN ('','done','skip')`
+	case compressModeSmart:
+		return `opt_status IN ('','done','skip','done-v2','skip-v2','lossless','skip-lossless')`
+	case compressModeExtreme:
+		// 已经有损编码过的图片（lossy-smart / lossy-extreme）永不重复编码。
+		return `opt_status IN ('','done','skip','done-v2','skip-v2','lossless','skip-lossless','skip-smart')`
+	default:
+		return `opt_status IN ('','done','skip')`
+	}
+}
+
+// compressTableMode 压缩单类资源中尚未处理过的图片，并把结果与新路径写回数据库。
+func compressTableMode(ctx context.Context, db *sql.DB, root string, src compressSource, mode string, progress func(string, int, int, []workerProgress)) (compressSummary, error) {
 	type item struct{ key, path string }
 	var list []item
-	// 旧版 done/skip 各重试一次，保留此前已节省的字节数。
-	rows, e := db.Query(`SELECT ` + src.key + `,local_path FROM ` + src.table + ` WHERE local_path<>'' AND opt_status IN ('','done','skip') AND ` + src.where)
+	where := src.where
+	if mode != "" {
+		where = src.whereAll
+	}
+	rows, e := db.Query(`SELECT ` + src.key + `,local_path FROM ` + src.table + ` WHERE local_path<>'' AND ` + optStatusFilterForMode(mode) + ` AND ` + where)
 	if e != nil {
 		return compressSummary{}, e
 	}
@@ -181,26 +205,70 @@ func compressTable(ctx context.Context, db *sql.DB, root string, src compressSou
 				slots[w].file.Store(filepath.Base(v.path))
 				report()
 				state := "skip-v2"
+				if mode != "" {
+					state = "skip-" + mode
+				}
 				savedBytes := int64(0)
+				newRelPath := v.path
+				var newAbsPath string
+				var pathChanged bool
+
 				if !valid {
 					state = "failed"
 				} else if statErr != nil || !info.Mode().IsRegular() {
 					state = "missing"
-				} else if n, ok, err := optimizePNGFileStatsProgress(abs, func(p int) {
-					if slots[w].percent.Swap(int64(p)) != int64(p) {
-						report()
+				} else if mode == "" {
+					if n, ok, err := optimizePNGFileStatsProgress(abs, func(p int) {
+						if slots[w].percent.Swap(int64(p)) != int64(p) {
+							report()
+						}
+					}); err != nil {
+						state = "failed"
+					} else if ok {
+						state = "done-v2"
+						savedBytes = n
+						compressed.Add(1)
+						saved.Add(n)
 					}
-				}); err != nil {
-					state = "failed"
-				} else if ok {
-					state = "done-v2"
-					savedBytes = n
-					compressed.Add(1)
-					saved.Add(n)
+				} else {
+					rawBytes, readErr := os.ReadFile(abs)
+					if readErr != nil {
+						state = "failed"
+					} else if out, err := compressImageBytes(rawBytes, filepath.Ext(abs), src.target, mode, func(p int) {
+						if slots[w].percent.Swap(int64(p)) != int64(p) {
+							report()
+						}
+					}); err != nil {
+						state = "failed"
+					} else if out.Replaced {
+						if writtenAbs, changed, werr := replaceImageFileAtomically(abs, out.Ext, out.Data); werr != nil {
+							state = "failed"
+						} else {
+							newAbsPath = writtenAbs
+							pathChanged = changed
+							if changed {
+								if rel, rerr := filepath.Rel(root, writtenAbs); rerr == nil {
+									newRelPath = filepath.ToSlash(rel)
+								}
+							}
+							state = out.Status
+							savedBytes = out.SavedBytes
+							compressed.Add(1)
+							saved.Add(out.SavedBytes)
+						}
+					} else {
+						state = out.Status
+					}
 				}
-				if _, err := db.Exec(`UPDATE `+src.table+` SET opt_status=?,opt_saved=opt_saved+? WHERE `+src.key+`=?`, state, savedBytes, v.key); err != nil {
+				if _, err := db.Exec(`UPDATE `+src.table+` SET local_path=?,opt_status=?,opt_saved=opt_saved+? WHERE `+src.key+`=?`, newRelPath, state, savedBytes, v.key); err != nil {
+					if pathChanged && newAbsPath != "" {
+						_ = os.Remove(newAbsPath)
+					}
 					fail(err)
 					return
+				}
+				if pathChanged {
+					cleanupStalePath(abs, newAbsPath)
 				}
 				slots[w].completed.Add(1)
 				done.Add(1)
@@ -219,12 +287,19 @@ func compressTable(ctx context.Context, db *sql.DB, root string, src compressSou
 	return sum, nil
 }
 
+type compressRequest struct {
+	target string
+	mode   string
+}
+
 // runCompression 在后台进程中执行一次批量压缩，并把进度写入共享状态。
-func runCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, target string) {
+func runCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, req compressRequest) {
+	mode := normalizeCompressMode(req.mode)
 	mu.Lock()
 	st.Compressing = true
 	st.Phases = nil
-	st.CompressTarget = compressLabel(target)
+	st.CompressTarget = compressLabel(req.target)
+	st.CompressMode = compressModeLabel(mode)
 	st.Phase, st.Completed, st.Total = "准备压缩", 0, 0
 	st.CompressTotal, st.Compressed, st.SavedBytes = 0, 0, 0
 	st.CompressWorkers = nil
@@ -242,7 +317,7 @@ func runCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, t
 	}
 	defer db.Close()
 
-	sum, e := compressAssets(ctx, db, c.Root, target, func(phase string, completed, total int, workers []workerProgress) {
+	sum, e := compressAssetsWithMode(ctx, db, c.Root, req.target, mode, func(phase string, completed, total int, workers []workerProgress) {
 		mu.Lock()
 		tracker.update(phase, completed, total)
 		st.Phase, st.Completed, st.Total = phase, completed, total
@@ -254,7 +329,7 @@ func runCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, t
 	// 累计已节省字节数（跨多次压缩），与磁盘实际状态对应。
 	var totalSaved int64
 	for _, src := range compressSources {
-		if target != "" && src.target != target {
+		if req.target != "" && src.target != req.target {
 			continue
 		}
 		var n int64

@@ -160,6 +160,7 @@ func adminAction(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Action string `json:"action"`
 		Target string `json:"target"`
+		Mode   string `json:"mode"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -174,12 +175,23 @@ func adminAction(w http.ResponseWriter, r *http.Request) {
 		err = callWorker("sync")
 	case "compress":
 		path := "compress"
+		var params []string
 		if in.Target != "" {
 			if !validCompressTarget(in.Target) {
 				http.Error(w, "未知压缩目标", http.StatusBadRequest)
 				return
 			}
-			path += "?target=" + in.Target
+			params = append(params, "target="+in.Target)
+		}
+		if in.Mode != "" {
+			if !validCompressMode(in.Mode) {
+				http.Error(w, "未知压缩模式", http.StatusBadRequest)
+				return
+			}
+			params = append(params, "mode="+normalizeCompressMode(in.Mode))
+		}
+		if len(params) > 0 {
+			path += "?" + strings.Join(params, "&")
 		}
 		err = callWorker(path)
 	case "compress_stop":

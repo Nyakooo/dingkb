@@ -48,6 +48,7 @@ type status struct {
 	SavedBytes      int64            `json:"saved_bytes"`
 	TotalSaved      int64            `json:"total_saved,omitempty"`
 	CompressTarget  string           `json:"compress_target,omitempty"`
+	CompressMode    string           `json:"compress_mode,omitempty"`
 	CompressWorkers []workerProgress `json:"compress_workers,omitempty"`
 	Phases          []phaseStatus    `json:"phases,omitempty"`
 	WebURL          string           `json:"web_url,omitempty"`
@@ -217,7 +218,7 @@ func safeSyncOnceProgress(ctx context.Context, c config, progress func(string, i
 	return syncOnceProgress(ctx, c, progress)
 }
 
-func safeRunCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, target string) {
+func safeRunCompression(ctx context.Context, c config, mu *sync.Mutex, st *status, req compressRequest) {
 	defer func() {
 		if r := recover(); r != nil {
 			logWorker("压缩任务发生 panic: %v\n%s", r, debug.Stack())
@@ -230,7 +231,7 @@ func safeRunCompression(ctx context.Context, c config, mu *sync.Mutex, st *statu
 			_ = atomicJSON(filepath.Join(configDir(), "status.json"), snapshot)
 		}
 	}()
-	runCompression(ctx, c, mu, st, target)
+	runCompression(ctx, c, mu, st, req)
 }
 
 func startWorker() error {
@@ -315,7 +316,7 @@ func worker() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	requests := make(chan struct{}, 1)
-	compressRequests := make(chan string, 1)
+	compressRequests := make(chan compressRequest, 1)
 	var compressCancel context.CancelFunc
 	mux := http.NewServeMux()
 	auth := func(w http.ResponseWriter, r *http.Request) bool {
@@ -353,8 +354,13 @@ func worker() error {
 				http.Error(w, "未知压缩目标", http.StatusBadRequest)
 				return
 			}
+			mode := r.URL.Query().Get("mode")
+			if !validCompressMode(mode) {
+				http.Error(w, "未知压缩模式", http.StatusBadRequest)
+				return
+			}
 			select {
-			case compressRequests <- target:
+			case compressRequests <- compressRequest{target: target, mode: normalizeCompressMode(mode)}:
 			default:
 			}
 			w.WriteHeader(200)
@@ -427,12 +433,12 @@ func worker() error {
 				default:
 				}
 			}
-		case target := <-compressRequests:
+		case req := <-compressRequests:
 			cctx, ccancel := context.WithCancel(ctx)
 			mu.Lock()
 			compressCancel = ccancel
 			mu.Unlock()
-			safeRunCompression(cctx, c, &mu, &st, target)
+			safeRunCompression(cctx, c, &mu, &st, req)
 			ccancel()
 			mu.Lock()
 			compressCancel = nil
