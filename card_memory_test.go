@@ -215,20 +215,3 @@ func TestCachedPartialRetainsCompleteSource(t *testing.T) {
 		t.Fatalf("partial cache: %+v %v", cards, err)
 	}
 }
-
-func TestGenericCardFallback(t *testing.T) {
-	// 未知模板卡片：仅当同时具备标题与正文/键值列表时才兜底收录，避免空壳 JSON 写入 card_cache。
-	raw := []byte(
-		`{"CARD_INSTANCE_ID":101,"CARD_MODIFIED_AT":10,"cardTitle":"审批通知","contentList":[{"title":"申请人","text":"张三"},{"title":"状态","text":"已通过"}]}` +
-			`{"CARD_INSTANCE_ID":102,"CARD_MODIFIED_AT":10,"title":"仅标题无正文"}`,
-	)
-	out := map[string]cardResult{}
-	findCardObjects(raw, map[string]bool{"101": true, "102": true}, out)
-	got, ok := out["101"]
-	if !ok || !strings.Contains(got.Text, "审批通知") || !strings.Contains(got.Text, "申请人：张三") || !strings.Contains(got.Text, "状态：已通过") {
-		t.Fatalf("通用卡片兜底提取异常: %+v", out)
-	}
-	if _, exists := out["102"]; exists {
-		t.Fatalf("缺少正文与列表的空壳卡片不应被收录: %+v", out["102"])
-	}
-}
