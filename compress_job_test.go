@@ -69,7 +69,7 @@ func TestCompressAssetsBatch(t *testing.T) {
 	if e = db.QueryRow(`SELECT opt_status,opt_saved FROM assets WHERE id='a'`).Scan(&state, &saved); e != nil {
 		t.Fatal(e)
 	}
-	if state != "done" || saved <= 0 {
+	if state != "done-v2" || saved <= 0 {
 		t.Fatalf("压缩状态未写入: %s %d", state, saved)
 	}
 	for _, q := range []string{
@@ -80,7 +80,7 @@ func TestCompressAssetsBatch(t *testing.T) {
 		if e = db.QueryRow(q).Scan(&opt); e != nil {
 			t.Fatal(e)
 		}
-		if opt != "done" {
+		if opt != "done-v2" {
 			t.Fatalf("压缩状态未写入: %s", opt)
 		}
 	}
@@ -320,5 +320,37 @@ func TestCompressCanceled(t *testing.T) {
 	}
 	if sum.Total != 24 {
 		t.Fatalf("压缩总数错误: %+v", sum)
+	}
+}
+
+func TestCompressRevisitsLegacyOnce(t *testing.T) {
+	root := t.TempDir()
+	db, err := openStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	img := image.NewNRGBA(image.Rect(0, 0, 128, 128))
+	src := insertBeforeIEND(t, encodePNG(t, img), pngExtra("tEXt", oldPNGMarker))
+	for _, state := range []string{"done", "skip"} {
+		name := state + ".png"
+		if err := os.WriteFile(filepath.Join(root, name), src, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO avatars(uid,local_path,opt_status,opt_saved) VALUES(?,?,?,123)", state, name, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum, err := compressAssets(t.Context(), db, root, "avatars", nil)
+	if err != nil || sum.Compressed != 2 {
+		t.Fatalf("legacy: %+v %v", sum, err)
+	}
+	var saved int64
+	if err := db.QueryRow("SELECT sum(opt_saved) FROM avatars").Scan(&saved); err != nil || saved != 246+sum.Saved {
+		t.Fatalf("saved=%d, %v", saved, err)
+	}
+	again, err := compressAssets(t.Context(), db, root, "avatars", nil)
+	if err != nil || again.Total != 0 {
+		t.Fatalf("repeat: %+v %v", again, err)
 	}
 }

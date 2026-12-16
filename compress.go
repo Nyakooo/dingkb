@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const (
@@ -19,8 +20,9 @@ const (
 
 var pngSignature = []byte{137, 80, 78, 71, 13, 10, 26, 10}
 
-// pngOptimizeMarker 是写入已优化 PNG 的标记，便于重复压缩时快速跳过。
-var pngOptimizeMarker = []byte("DingKB\x00optimized")
+// 旧标记仅在成功替换文件时更新。
+var oldPNGMarker = []byte("DingKB\x00optimized")
+var pngOptimizeMarker = []byte("DingKB\x00optimized-v2")
 
 // hasPNGOptimizeMarker 快速扫描 PNG 块，判断文件是否已由本程序压缩过。
 func hasPNGOptimizeMarker(input []byte) bool {
@@ -33,7 +35,7 @@ func hasPNGOptimizeMarker(input []byte) bool {
 			return false
 		}
 		kind := string(input[offset+4 : offset+8])
-		if kind == "tEXt" && bytes.HasPrefix(input[offset+8:offset+8+int(n)], pngOptimizeMarker) {
+		if kind == "tEXt" && bytes.Equal(input[offset+8:offset+8+int(n)], pngOptimizeMarker) {
 			return true
 		}
 		offset += 12 + int(n)
@@ -44,20 +46,15 @@ func hasPNGOptimizeMarker(input []byte) bool {
 	return false
 }
 
-// pngOptimizeMarkerChunk 生成标记用的 tEXt 块。
-func pngOptimizeMarkerChunk() []byte {
-	var h [8]byte
-	binary.BigEndian.PutUint32(h[:4], uint32(len(pngOptimizeMarker)))
-	copy(h[4:], "tEXt")
-	c := crc32.NewIEEE()
-	c.Write(h[4:])
-	c.Write(pngOptimizeMarker)
-	var x [4]byte
-	binary.BigEndian.PutUint32(x[:], c.Sum32())
-	out := make([]byte, 0, len(h)+len(pngOptimizeMarker)+4)
-	out = append(out, h[:]...)
-	out = append(out, pngOptimizeMarker...)
-	return append(out, x[:]...)
+func writePNGChunk(out *bytes.Buffer, kind string, data []byte) {
+	start := out.Len()
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], uint32(len(data)))
+	out.Write(buf[:])
+	out.WriteString(kind)
+	out.Write(data)
+	binary.BigEndian.PutUint32(buf[:], crc32.ChecksumIEEE(out.Bytes()[start+4:]))
+	out.Write(buf[:])
 }
 
 var pngKnownChunks = map[string]bool{
@@ -83,8 +80,6 @@ type pngLayout struct {
 	bpp           int
 }
 
-// Recompresses PNG's IDAT stream without changing any uncompressed bytes or
-// ancillary chunks, and appends a marker chunk so repeats can be skipped.
 func optimizePNGBytes(input []byte) ([]byte, bool) {
 	return optimizePNGBytesProgress(input, nil)
 }
@@ -153,60 +148,83 @@ func optimizePNGBytesProgress(input []byte, progress func(int)) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	original, ok := inflatePNG(idat.Bytes())
-	if !ok || len(original) != layout.height*(layout.rowBytes+1) {
+	original, ok := inflatePNG(idat.Bytes(), layout.height*(layout.rowBytes+1))
+	if !ok {
 		return nil, false
 	}
 	p(15)
 
-	// 解压/压缩/自适应滤波三段均按处理字节数上报进度，保证进度与耗时成比例。
-	var best []byte
-	consider := func(raw []byte, from, to int) {
-		c, ok := deflatePNGProgress(raw, func(q int) {
-			p(from + q*(to-from)/100)
-		})
-		if ok && (best == nil || len(c) < len(best)) {
-			best = c
-		}
-	}
-	consider(original, 15, 50)
+	raw := original
+	var palette, alpha []byte
+	var pixels []byte
 	if layout.interlace == 0 && len(original) <= maxAdaptivePNG {
-		if pixels, ok := unfilterPNG(original, layout); ok {
-			consider(filterPNGAdaptive(pixels, layout, func(q int) {
-				p(50 + q*10/100)
-			}), 60, 95)
+		pixels, ok = unfilterPNG(original, layout)
+		if !ok {
+			return nil, false
+		}
+		if canChangePNGColor(chunks) && layout.bitDepth == 8 && (layout.colorType == 2 || layout.colorType == 6) {
+			packed, pal, trns, bits := indexedPNG(pixels, layout)
+			if packed != nil {
+				raw, palette, alpha = packed, pal, trns
+				ihdr = bytes.Clone(ihdr)
+				ihdr[8], ihdr[9] = bits, 3
+			} else if layout.colorType == 6 && opaquePNG(pixels) {
+				ihdr = bytes.Clone(ihdr)
+				ihdr[9] = 2
+				raw = stripPNGAlpha(original, layout.rowBytes, 1)
+				pixels = stripPNGAlpha(pixels, layout.rowBytes, 0)
+				layout.bpp = 3
+				layout.rowBytes = 3 * layout.width
+			}
+		}
+		if palette == nil && needsPNGFilter(raw, layout) {
+			raw = filterPNGAdaptive(pixels, layout, func(q int) { p(15 + q*15/100) })
 		}
 	}
-	if best == nil {
+	p(30)
+	best, ok := deflatePNGProgress(raw, func(q int) { p(30 + q*35/100) })
+	if !ok {
 		return nil, false
 	}
-
+	// 整图使用 Sub 能让相邻行的重复字节更容易被 DEFLATE 发现。
+	if pixels != nil && palette == nil && layout.colorType != 3 && filterPNGSub(raw, pixels, layout) {
+		if alt, ok := deflatePNGProgress(raw, func(q int) { p(65 + q*30/100) }); ok && len(alt) < len(best) {
+			best = alt
+		}
+	}
+	if len(best) >= len(input) {
+		p(100)
+		return nil, false
+	}
 	var out bytes.Buffer
+	out.Grow(len(best) + 128)
 	out.Write(pngSignature)
 	inserted := false
 	for _, c := range chunks {
-		if c.kind == "IEND" {
-			out.Write(pngOptimizeMarkerChunk())
-		}
-		if c.kind != "IDAT" {
+		switch c.kind {
+		case "IHDR":
+			writePNGChunk(&out, "IHDR", ihdr)
+		case "IDAT":
+			if inserted {
+				continue
+			}
+			if palette != nil {
+				writePNGChunk(&out, "PLTE", palette)
+			}
+			if len(alpha) > 0 {
+				writePNGChunk(&out, "tRNS", alpha)
+			}
+			writePNGChunk(&out, "IDAT", best)
+			inserted = true
+		case "IEND":
+			writePNGChunk(&out, "tEXt", pngOptimizeMarker)
 			out.Write(c.raw)
-			continue
+		default:
+			if c.kind == "tEXt" && (bytes.Equal(c.raw[8:len(c.raw)-4], oldPNGMarker) || bytes.Equal(c.raw[8:len(c.raw)-4], pngOptimizeMarker)) {
+				continue
+			}
+			out.Write(c.raw)
 		}
-		if inserted {
-			continue
-		}
-		inserted = true
-		var head [8]byte
-		binary.BigEndian.PutUint32(head[:4], uint32(len(best)))
-		copy(head[4:], "IDAT")
-		out.Write(head[:])
-		out.Write(best)
-		sum := crc32.NewIEEE()
-		sum.Write(head[4:])
-		sum.Write(best)
-		var crc [4]byte
-		binary.BigEndian.PutUint32(crc[:], sum.Sum32())
-		out.Write(crc[:])
 	}
 	if out.Len() >= len(input) {
 		p(100)
@@ -336,36 +354,39 @@ func parsePNGLayout(ihdr []byte) (pngLayout, bool) {
 	return l, true
 }
 
-func inflatePNG(data []byte) ([]byte, bool) {
+func inflatePNG(data []byte, expected int) ([]byte, bool) {
 	src := bytes.NewReader(data)
 	r, e := zlib.NewReader(src)
 	if e != nil {
 		return nil, false
 	}
 	var out bytes.Buffer
-	n, e := io.Copy(&out, io.LimitReader(r, maxInflatedPNG+1))
+	out.Grow(min(expected, len(data)*4, 4<<20))
+	n, err := io.Copy(&out, io.LimitReader(r, int64(expected)+1))
 	closeErr := r.Close()
-	if e != nil || closeErr != nil || n > maxInflatedPNG || src.Len() != 0 {
+	if err != nil || n != int64(expected) || closeErr != nil || src.Len() != 0 {
 		return nil, false
 	}
 	return out.Bytes(), true
 }
 
-// deflatePNGProgress 使用最佳压缩级别进行 zlib 压缩，并按已写入的未压缩字节上报
-// 0-100 的进度。分块写入不改变最终压缩结果（未显式 Flush），仅提供更细的进度粒度。
+var pngWriters = sync.Pool{New: func() any {
+	w, _ := zlib.NewWriterLevel(io.Discard, 7)
+	return w
+}}
+
 func deflatePNGProgress(data []byte, progress func(int)) ([]byte, bool) {
 	var out bytes.Buffer
-	w, e := zlib.NewWriterLevel(&out, zlib.BestCompression)
-	if e != nil {
-		return nil, false
-	}
+	w := pngWriters.Get().(*zlib.Writer)
+	w.Reset(&out)
+	defer func() { w.Reset(io.Discard); pngWriters.Put(w) }()
 	const chunk = 64 << 10
 	for off := 0; off < len(data); {
 		end := off + chunk
 		if end > len(data) {
 			end = len(data)
 		}
-		if _, e = w.Write(data[off:end]); e != nil {
+		if _, e := w.Write(data[off:end]); e != nil {
 			w.Close()
 			return nil, false
 		}
@@ -374,7 +395,7 @@ func deflatePNGProgress(data []byte, progress func(int)) ([]byte, bool) {
 			progress(int(int64(off) * 100 / int64(len(data))))
 		}
 	}
-	if e = w.Close(); e != nil {
+	if e := w.Close(); e != nil {
 		return nil, false
 	}
 	return out.Bytes(), true
@@ -532,4 +553,69 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// tRNS、sBIT、bKGD 等块的含义依赖颜色类型，遇到这些块时只压缩像素流。
+func canChangePNGColor(chunks []pngChunk) bool {
+	for _, c := range chunks {
+		switch c.kind {
+		case "IHDR", "IDAT", "IEND", "tEXt", "zTXt", "iTXt", "gAMA", "cHRM", "sRGB", "iCCP", "pHYs", "tIME", "eXIf":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func opaquePNG(pixels []byte) bool {
+	for i := 3; i < len(pixels); i += 4 {
+		if pixels[i] != 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// PNG 各通道独立预测。跳过每行的滤波标记后，可直接去掉完全不透明的 alpha 通道。
+func stripPNGAlpha(data []byte, rowBytes, prefix int) []byte {
+	j := 0
+	for i := 0; i < len(data); i += rowBytes + prefix {
+		if prefix != 0 {
+			data[j] = data[i]
+			j++
+		}
+		for k := i + prefix; k < i+prefix+rowBytes; k += 4 {
+			copy(data[j:j+3], data[k:k+3])
+			j += 3
+		}
+	}
+	return data[:j]
+}
+
+func needsPNGFilter(data []byte, l pngLayout) bool {
+	for i := 0; i < len(data); i += l.rowBytes + 1 {
+		if data[i] != 0 {
+			return false
+		}
+	}
+	return l.colorType != 3
+}
+
+func filterPNGSub(data, pixels []byte, l pngLayout) bool {
+	changed := false
+	for y := 0; y < l.height; y++ {
+		row := data[y*(l.rowBytes+1) : (y+1)*(l.rowBytes+1)]
+		if row[0] == 1 {
+			continue
+		}
+		changed = true
+		row[0] = 1
+		src := pixels[y*l.rowBytes : (y+1)*l.rowBytes]
+		dst := row[1:]
+		copy(dst, src[:l.bpp])
+		for i := l.bpp; i < len(src); i++ {
+			dst[i] = src[i] - src[i-l.bpp]
+		}
+	}
+	return changed
 }

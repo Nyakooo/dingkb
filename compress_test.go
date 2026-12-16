@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"hash/crc32"
 	"image"
@@ -270,4 +271,98 @@ func TestOptimizePNGRejectsUnsafeInput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOptimizePNGColorReduction(t *testing.T) {
+	const width, height = 129, 64
+	for _, tc := range []struct {
+		name             string
+		opaque, metadata bool
+		wantType         byte
+	}{
+		{"transparent_palette", false, false, 3}, {"opaque_rgba", true, false, 2}, {"significant_bits", true, true, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := make([]byte, 13)
+			binary.BigEndian.PutUint32(hdr, width)
+			binary.BigEndian.PutUint32(hdr[4:], height)
+			hdr[8], hdr[9] = 8, 6
+			var data bytes.Buffer
+			z, err := zlib.NewWriterLevel(&data, zlib.NoCompression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var prior []byte
+			for y := 0; y < height; y++ {
+				row := make([]byte, width*4)
+				for x := 0; x < width; x++ {
+					if tc.opaque {
+						copy(row[x*4:], []byte{byte(x), byte(y), 100, 255})
+					} else {
+						copy(row[x*4:], []byte{byte(x % 3), byte(y % 2), 72, byte(x % 3 * 127)})
+					}
+				}
+				filtered := make([]byte, 1+len(row))
+				filtered[0] = byte(y % 5)
+				filterPNGRow(filtered[0], row, prior, 4, filtered[1:])
+				if _, err := z.Write(filtered); err != nil {
+					t.Fatal(err)
+				}
+				prior = row
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			src := append(bytes.Clone(pngSignature), pngExtra("IHDR", hdr)...)
+			metadata := pngExtra("sBIT", []byte{8, 8, 8, 8})
+			if tc.metadata {
+				src = append(src, metadata...)
+			}
+			src = append(src, pngExtra("IDAT", data.Bytes())...)
+			src = append(src, pngExtra("tEXt", oldPNGMarker)...)
+			src = append(src, pngExtra("IEND", nil)...)
+			out, ok := optimizePNGBytes(src)
+			if !ok || out[25] != tc.wantType || !hasPNGOptimizeMarker(out) || bytes.Contains(out, pngExtra("tEXt", oldPNGMarker)) {
+				t.Fatal("unexpected color type or marker")
+			}
+			if tc.metadata && !bytes.Contains(out, metadata) {
+				t.Fatal("lost sBIT")
+			}
+			assertSamePixels(t, src, out)
+		})
+	}
+}
+
+func BenchmarkOptimizePNG(b *testing.B) {
+	im := image.NewNRGBA(image.Rect(0, 0, 1280, 720))
+	for y := 0; y < 720; y++ {
+		for x := 0; x < 1280; x++ {
+			c := color.NRGBA{241, 244, 249, 255}
+			if x < 260 {
+				c = color.NRGBA{41, 54, 83, 255}
+			}
+			if y%48 < 34 && x > 300 && x < 1000 {
+				c = color.NRGBA{255, 255, 255, 255}
+				if y%48 > 10 && y%48 < 24 && x > 318 && x < 318+(y/48*179)%610 && (x*19+y*13+x*y)%11 < 4 {
+					c = color.NRGBA{31, 45, 51, 255}
+				}
+			}
+			im.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, im); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var saved int
+	for range b.N {
+		out, ok := optimizePNGBytes(buf.Bytes())
+		if !ok {
+			b.Fatal("no savings")
+		}
+		saved = buf.Len() - len(out)
+	}
+	b.ReportMetric(float64(saved), "saved-B/op")
 }

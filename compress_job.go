@@ -80,7 +80,8 @@ func compressAssets(ctx context.Context, db *sql.DB, root, target string, progre
 func compressTable(ctx context.Context, db *sql.DB, root string, src compressSource, progress func(string, int, int, []workerProgress)) (compressSummary, error) {
 	type item struct{ key, path string }
 	var list []item
-	rows, e := db.Query(`SELECT ` + src.key + `,local_path FROM ` + src.table + ` WHERE local_path<>'' AND opt_status='' AND ` + src.where)
+	// 旧版 done/skip 各重试一次，保留此前已节省的字节数。
+	rows, e := db.Query(`SELECT ` + src.key + `,local_path FROM ` + src.table + ` WHERE local_path<>'' AND opt_status IN ('','done','skip') AND ` + src.where)
 	if e != nil {
 		return compressSummary{}, e
 	}
@@ -179,24 +180,25 @@ func compressTable(ctx context.Context, db *sql.DB, root string, src compressSou
 				slots[w].percent.Store(0)
 				slots[w].file.Store(filepath.Base(v.path))
 				report()
-				state := "skip"
+				state := "skip-v2"
 				savedBytes := int64(0)
 				if !valid {
 					state = "failed"
 				} else if statErr != nil || !info.Mode().IsRegular() {
 					state = "missing"
 				} else if n, ok, err := optimizePNGFileStatsProgress(abs, func(p int) {
-					slots[w].percent.Store(int64(p))
-					report()
+					if slots[w].percent.Swap(int64(p)) != int64(p) {
+						report()
+					}
 				}); err != nil {
 					state = "failed"
 				} else if ok {
-					state = "done"
+					state = "done-v2"
 					savedBytes = n
 					compressed.Add(1)
 					saved.Add(n)
 				}
-				if _, err := db.Exec(`UPDATE `+src.table+` SET opt_status=?,opt_saved=CASE WHEN ?>0 THEN ? ELSE opt_saved END WHERE `+src.key+`=?`, state, savedBytes, savedBytes, v.key); err != nil {
+				if _, err := db.Exec(`UPDATE `+src.table+` SET opt_status=?,opt_saved=opt_saved+? WHERE `+src.key+`=?`, state, savedBytes, v.key); err != nil {
 					fail(err)
 					return
 				}

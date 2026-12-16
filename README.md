@@ -102,6 +102,7 @@ go build -o dingkb.exe .
 | 附件 / 缩略图 / 头像 | `Documents/DingKB/{attachments,thumbnails,avatars}/` |
 | 配置与运行状态 | Windows `%APPDATA%\DingKB` · Linux `~/.config/DingKB` · macOS `~/Library/Application Support/DingKB` |
 
+- **无损 PNG 压缩**：在「管理 → 资源占用」中运行。对符合条件的图片使用精确调色板或移除完全不透明的 Alpha 通道，不缩放、不近似取色。保留原有元数据，仅更新 DingKB 压缩标记，文件变小才替换。旧版已处理或跳过的 PNG 会在下一次手动压缩时重新检查一次，历史节省量会累加。
 - **全量热备份**：在网页「管理 → 资源占用」点击 **全量打包导出 (.zip)**，或执行 `dingkb backup`。通过 SQLite `VACUUM INTO` 热快照 + 混合压缩策略（数据库/文本 `Deflate`，图片/音视频 `Store` 直存）高速流式生成，内含 `manifest.json`（含 `SHA-256` 校验）、数据库、全部静态资源与配置。
 - 请将备份保存到知识库的 `attachments`、`thumbnails`、`avatars` 目录之外，避免备份包含自身。
 - 备份包内的 `config/config.json` 含本机 API Token，请仅保存在个人私有存储中。
