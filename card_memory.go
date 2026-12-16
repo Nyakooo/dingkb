@@ -101,11 +101,20 @@ type loadedLoginCard struct {
 	LoginMethod string      `json:"loginMethod"`
 }
 
-type loadedSummaryCard struct {
-	ID       json.Number `json:"CARD_INSTANCE_ID"`
-	Modified int64       `json:"CARD_MODIFIED_AT"`
-	Title    string      `json:"title"`
-	Summary  string      `json:"summary"`
+type loadedGenericCard struct {
+	ID          json.Number `json:"CARD_INSTANCE_ID"`
+	Modified    int64       `json:"CARD_MODIFIED_AT"`
+	Title       string      `json:"title"`
+	CardTitle   string      `json:"cardTitle"`
+	HeaderTitle string      `json:"headerTitle"`
+	Summary     string      `json:"summary"`
+	Desc        string      `json:"desc"`
+	Content     string      `json:"content"`
+	Text        string      `json:"text"`
+	ContentList []struct {
+		Title string `json:"title"`
+		Text  string `json:"text"`
+	} `json:"contentList"`
 }
 
 type loadedMeetingCard struct {
@@ -422,17 +431,35 @@ func acceptCardObject(data []byte, wanted map[string]bool, out map[string]cardRe
 			candidate.Complete = true
 			break
 		}
-		var summary loadedSummaryCard
-		if json.Unmarshal(data[:int(decoder.InputOffset())], &summary) != nil ||
-			strings.TrimSpace(summary.Title) == "" || strings.TrimSpace(summary.Summary) == "" {
+		var generic loadedGenericCard
+		if json.Unmarshal(data[:int(decoder.InputOffset())], &generic) != nil {
 			return false
 		}
-		raw, err := json.Marshal(summary)
+		title := firstNonEmpty(generic.Title, generic.CardTitle, generic.HeaderTitle)
+		body := firstNonEmpty(generic.Summary, generic.Desc, generic.Content, generic.Text)
+		var lines []string
+		for _, item := range generic.ContentList {
+			k, v := strings.TrimSpace(item.Title), strings.TrimSpace(item.Text)
+			if k != "" && v != "" {
+				lines = append(lines, k+"："+v)
+			}
+		}
+		if title == "" || (body == "" && len(lines) == 0) {
+			return false
+		}
+		raw, err := json.Marshal(generic)
 		if err != nil {
 			return false
 		}
+		parts := []string{title}
+		if body != "" {
+			parts = append(parts, body)
+		}
+		if len(lines) > 0 {
+			parts = append(parts, strings.Join(lines, "\n"))
+		}
 		candidate.Raw = string(raw)
-		candidate.Text = strings.TrimSpace(summary.Title) + "\n\n" + strings.TrimSpace(summary.Summary)
+		candidate.Text = strings.Join(parts, "\n\n")
 		candidate.Complete = false
 	}
 	old, ok := out[c.ID.String()]
@@ -440,6 +467,15 @@ func acceptCardObject(data []byte, wanted map[string]bool, out map[string]cardRe
 		out[c.ID.String()] = candidate
 	}
 	return true
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func loadedCardTexts(ctx context.Context, items []item) map[string]string {

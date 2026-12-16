@@ -152,3 +152,64 @@ func TestAssetFullRemoteProxyAndFallback(t *testing.T) {
 		t.Fatalf("远程失败时未回退到本地图片: code=%d source=%q len=%d", w2.Code, w2.Header().Get("X-Asset-Source"), w2.Body.Len())
 	}
 }
+
+func TestMediaURLCandidatesAndRemoteOnlyImage(t *testing.T) {
+	cands := mediaURLCandidates("https://down-cdn.dingtalk.com/media/demo_640_360.jpg")
+	if len(cands) != 2 || cands[0] != "https://down-cdn.dingtalk.com/media/demo_640_360.jpg" || cands[1] != "https://down-cdn.dingtalk.com/media/demo_640_360.png" {
+		t.Fatalf("mediaURLCandidates 应包含 .jpg 与 .png 回退: %v", cands)
+	}
+
+	// 验证 local_path 为空但有 asset_remote 的聊天图片，thumb=1 也能按 .jpg(404)->.png(200) 动态拉取展示
+	dir := t.TempDir()
+	db, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind) VALUES('c1','测试群','群聊')`,
+		`INSERT INTO messages(key,conversation_id,sender,timestamp,body,content_type) VALUES('m1','c1','张三',1,'[图片]',2)`,
+		`INSERT INTO assets(id,message_key,name,local_path,kind) VALUES('img2','m1','photo.jpg','','image')`,
+		`INSERT INTO asset_remote(asset_id,url) VALUES('img2','https://down-cdn.dingtalk.com/media/demo_640_360.jpg')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	byKey, err := loadAssetsByMessageKeys(db, []string{"m1"})
+	if err != nil || len(byKey["m1"]) != 1 || !byKey["m1"][0].Available {
+		t.Fatalf("带远程链接的未落盘图片应标记 Available=true: %+v %v", byKey, err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	h := webHandler(root, db, "1001")
+
+	remotePNG := makeTestPNG(t, 320, 180)
+	origClient := remoteAssetClient
+	t.Cleanup(func() { remoteAssetClient = origClient })
+	remoteAssetClient = func() *http.Client {
+		return &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, ".jpg") {
+				return &http.Response{StatusCode: 404, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			}
+			return &http.Response{
+				StatusCode:    200,
+				Header:        http.Header{"Content-Type": []string{"image/png"}},
+				Body:          io.NopCloser(bytes.NewReader(remotePNG)),
+				ContentLength: int64(len(remotePNG)),
+			}, nil
+		})}
+	}
+
+	req := httptest.NewRequest("GET", "http://127.0.0.1/api/asset?id=img2&thumb=1", nil)
+	req.Host = "127.0.0.1:52745"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || w.Header().Get("X-Asset-Source") != "remote" || !bytes.Equal(w.Body.Bytes(), remotePNG) {
+		t.Fatalf("未落盘图片远程回退 .png 失败: code=%d source=%q len=%d", w.Code, w.Header().Get("X-Asset-Source"), w.Body.Len())
+	}
+}

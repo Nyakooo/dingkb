@@ -645,7 +645,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 		full := r.URL.Query().Get("full") == "1"
 		var p, kind, remoteURL string
 		if r.URL.Query().Get("thumb") == "1" {
-			if e := db.QueryRow(`SELECT coalesce((SELECT local_path FROM thumbnails WHERE asset_id=assets.id),local_path), kind, '' FROM assets WHERE id=?`, id).Scan(&p, &kind, &remoteURL); e != nil {
+			if e := db.QueryRow(`SELECT coalesce((SELECT local_path FROM thumbnails WHERE asset_id=a.id),a.local_path), a.kind, coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.id=?`, id).Scan(&p, &kind, &remoteURL); e != nil {
 				http.NotFound(w, r)
 				return
 			}
@@ -655,7 +655,7 @@ func webHandlerWithToken(root *os.Root, db *sql.DB, uid, token string) http.Hand
 				return
 			}
 		}
-		if full && kind == "image" && remoteURL != "" && isSmallLocalImage(root, p) {
+		if kind == "image" && remoteURL != "" && (p == "" || (full && isSmallLocalImage(root, p))) {
 			if data, ct, err := fetchRemoteOriginalImage(r.Context(), remoteAssetClient(), remoteURL); err == nil {
 				w.Header().Set("Content-Type", ct)
 				w.Header().Set("X-Asset-Source", "remote")

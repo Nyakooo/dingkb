@@ -226,19 +226,19 @@ func loadAssetsByMessageKeys(db *sql.DB, keys []string) (map[string][]storedAsse
 		for i, k := range batch {
 			args[i] = k
 		}
-		rows, err := db.Query(`SELECT message_key,id,name,local_path,kind FROM assets WHERE message_key IN (`+placeholders+`) ORDER BY id`, args...)
+		rows, err := db.Query(`SELECT a.message_key,a.id,a.name,a.local_path,a.kind,coalesce(r.url,'') FROM assets a LEFT JOIN asset_remote r ON r.asset_id=a.id WHERE a.message_key IN (`+placeholders+`) ORDER BY a.id`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var msgKey, kind string
+			var msgKey, kind, remoteURL string
 			var a storedAsset
-			if err = rows.Scan(&msgKey, &a.ID, &a.Name, &a.Path, &kind); err != nil {
+			if err = rows.Scan(&msgKey, &a.ID, &a.Name, &a.Path, &kind, &remoteURL); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			a.Available = a.Path != ""
 			a.Image = kind == "image"
+			a.Available = a.Path != "" || (a.Image && remoteURL != "")
 			byKey[msgKey] = append(byKey[msgKey], a)
 		}
 		err = rows.Err()

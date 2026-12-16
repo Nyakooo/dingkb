@@ -136,7 +136,14 @@ func downloadMissing(ctx context.Context, db *sql.DB, root string, progress func
 		}
 		ext := safeExtension(r.name)
 		rel := filepath.ToSlash(filepath.Join("attachments", r.id+ext))
-		if err := downloadRemote(ctx, client, r.url, filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+		downloaded := false
+		for _, candidate := range mediaURLCandidates(r.url) {
+			if err := downloadRemote(ctx, client, candidate, filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+				downloaded = true
+				break
+			}
+		}
+		if !downloaded {
 			return nil
 		}
 		if _, err := db.Exec(`UPDATE assets SET local_path=? WHERE id=? AND local_path=''`, rel, r.id); err != nil {
@@ -196,15 +203,39 @@ func fetchRemoteImage(ctx context.Context, client *http.Client, raw string) ([]b
 	return data, sniff, nil
 }
 
-// fetchRemoteOriginalImage 优先尝试去掉钉钉 CDN 缩放后缀拉取高清原图，失败则回退原始链接。
-func fetchRemoteOriginalImage(ctx context.Context, client *http.Client, remoteURL string) ([]byte, string, error) {
+func mediaURLCandidates(remoteURL string) []string {
 	candidates := []string{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		for _, seen := range candidates {
+			if seen == u {
+				return
+			}
+		}
+		candidates = append(candidates, u)
+	}
 	if stripped := stripDingImageResizeSuffix(remoteURL); stripped != "" && stripped != remoteURL {
-		candidates = append(candidates, stripped)
+		add(stripped)
 	}
-	if remoteURL != "" {
-		candidates = append(candidates, remoteURL)
+	add(remoteURL)
+	// 从 @mediaId 解码出的 down-cdn 链接无法预先区分 .jpg 与 .png，自动互为回退。
+	lower := strings.ToLower(remoteURL)
+	if strings.HasPrefix(lower, "https://down-cdn.dingtalk.com/media/") {
+		if strings.HasSuffix(lower, ".jpg") {
+			add(remoteURL[:len(remoteURL)-4] + ".png")
+		} else if strings.HasSuffix(lower, ".png") {
+			add(remoteURL[:len(remoteURL)-4] + ".jpg")
+		}
 	}
+	return candidates
+}
+
+// fetchRemoteOriginalImage 优先尝试去掉钉钉 CDN 缩放后缀拉取高清原图，失败则回退原始链接及 .jpg/.png 变体。
+func fetchRemoteOriginalImage(ctx context.Context, client *http.Client, remoteURL string) ([]byte, string, error) {
+	candidates := mediaURLCandidates(remoteURL)
 	var lastErr error
 	for _, u := range candidates {
 		data, ct, err := fetchRemoteImage(ctx, client, u)
