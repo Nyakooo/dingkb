@@ -887,11 +887,23 @@ mark.hl-flash {
 .compress-stop { padding: 3px 10px; font-size: 11.5px; border-radius: 7px; color: var(--danger); border-color: var(--danger-border); font-weight: 500; }
 .compress-stop:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
 .compress-state .phase-bar { grid-column: auto; height: 7px; margin: 0; }
-.compress-state > .phase-bar i { transition: width .3s linear; }
-.compress-threads { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.compress-state > .phase-bar { margin-bottom: 10px; }
+.compress-state > .phase-bar i { transition: width .25s ease-out; }
+.compress-threads { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
 .compress-thread { display: grid; grid-template-columns: 64px minmax(0, 1fr) minmax(0, 180px); gap: 10px; align-items: center; font-size: 11px; color: var(--text-secondary); }
-.compress-thread .phase-bar { grid-column: auto; height: 6px; margin: 0; }
-.compress-thread .phase-bar i { transition: width .12s linear; }
+.compress-thread .phase-bar { grid-column: auto; height: 6px; margin: 0; position: relative; }
+.compress-thread .phase-bar i { position: relative; overflow: hidden; transition: width .16s ease-out; }
+.compress-thread .phase-bar i.active::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, .38) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: compress-sheen 1.1s linear infinite;
+}
+@keyframes compress-sheen {
+  to { transform: translateX(100%); }
+}
 .compress-thread .thread-file { display: flex; align-items: baseline; justify-content: flex-end; gap: 8px; min-width: 0; }
 .thread-fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .thread-size { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }

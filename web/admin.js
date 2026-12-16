@@ -852,6 +852,13 @@
       const modeTag = s.compress_mode ? ` · ${s.compress_mode}` : '';
       top.querySelector('.compress-top-label').textContent = '正在压缩' + label + modeTag;
       top.querySelector('strong').textContent = total ? `${done}/${total} · ${pct}%` : '准备中…';
+      let overall = box.querySelector(':scope > .phase-bar');
+      if (!overall) {
+        overall = el('div', 'phase-bar');
+        overall.append(el('i'));
+        box.append(overall);
+      }
+      overall.firstChild.style.width = pct + '%';
       const threads = Array.isArray(s.compress_workers) ? s.compress_workers : [];
       if (threads.length > 1) {
         let list = box.querySelector('.compress-threads');
@@ -862,6 +869,7 @@
             const row = el('div', 'compress-thread');
             const bar = el('div', 'phase-bar'), fill = el('i');
             fill.dataset.pct = '0';
+            fill.dataset.fileKey = '';
             bar.append(fill);
             const name = el('span', 'thread-name');
             name.append(el('b', '', '线程 ' + (i + 1)), el('small', 'thread-done', ''));
@@ -874,8 +882,9 @@
         }
         threads.forEach((w, i) => {
           const row = list.children[i]; if (!row) return;
-          const done = row.querySelector('.thread-done');
-          if (done) done.textContent = (Number(w.completed) || 0) + ' 张';
+          const completed = Number(w.completed) || 0;
+          const doneEl = row.querySelector('.thread-done');
+          if (doneEl) doneEl.textContent = completed + ' 张';
           const file = row.querySelector('.thread-file');
           const name = w.file || '';
           const size = Number(w.size) || 0;
@@ -893,26 +902,25 @@
             file.title = name + (size ? ' · ' + fmtBytes(size) : '');
           }
           const fill = row.querySelector('.phase-bar i'); if (!fill) return;
-          const pct = Math.max(0, Math.min(100, Number(w.percent) || 0));
+          const wPct = Math.max(0, Math.min(100, Number(w.percent) || 0));
           const last = Number(fill.dataset.pct) || 0;
-          if (pct < last) {
-            // 新文件开始，先瞬间归零再平滑填充，避免倒退动画。
+          const fileKey = `${completed}:${name}`;
+          const fileChanged = fill.dataset.fileKey !== '' && fill.dataset.fileKey !== fileKey;
+          if (fileChanged || wPct < last) {
+            // 新文件开始（即使两次轮询刚好落到相同百分比），先归零再平滑推进，避免视觉卡死。
             fill.style.transition = 'none';
             fill.style.width = '0%';
             void fill.offsetWidth;
             fill.style.transition = '';
           }
-          fill.style.width = pct + '%';
-          fill.dataset.pct = String(pct);
+          fill.classList.toggle('active', wPct > 0 && wPct < 100);
+          fill.style.width = wPct + '%';
+          fill.dataset.pct = String(wPct);
+          fill.dataset.fileKey = fileKey;
         });
       } else {
-        let bar = box.querySelector(':scope > .phase-bar');
-        if (!bar) {
-          bar = el('div', 'phase-bar');
-          bar.append(el('i'));
-          box.append(bar);
-        }
-        bar.firstChild.style.width = pct + '%';
+        const list = box.querySelector('.compress-threads');
+        if (list) list.remove();
       }
       return;
     }

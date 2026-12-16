@@ -348,24 +348,31 @@ func compressImageBytes(input []byte, ext, target, mode string, progress func(in
 			useLossy = true
 		}
 	}
-	p(40)
+	p(35)
 
 	if useLossy {
 		maxAllowed := int64(float64(origSize) * (1.0 - lossyMinSaveRatio))
 		for idx, q := range lt.qualities {
+			base := 35 + idx*45/len(lt.qualities)
+			mid := 35 + (idx*2+1)*45/(len(lt.qualities)*2)
+			end := 35 + (idx+1)*45/len(lt.qualities)
+			p(base)
 			out, err := encodeWebP(img, false, q)
 			if err != nil {
 				continue
 			}
-			p(50 + (idx+1)*35/len(lt.qualities))
+			p(mid)
 			if int64(len(out)) > maxAllowed {
+				p(end)
 				continue
 			}
 			decoded, err := webp.Decode(bytes.NewReader(out))
 			if err != nil {
+				p(end)
 				continue
 			}
 			meanS, localS := computeSSIM(img, decoded)
+			p(end)
 			if meanS >= lt.minMeanSSIM && localS >= lt.minLocalSSIM {
 				p(100)
 				return imageCompressOutcome{
@@ -389,13 +396,17 @@ func compressImageBytes(input []byte, ext, target, mode string, progress func(in
 	bestSize := origSize
 
 	if ext == ".png" {
-		if pngOut, ok := optimizePNGBytes(input); ok && int64(len(pngOut)) < bestSize {
+		if pngOut, ok := optimizePNGBytesProgress(input, func(sub int) {
+			p(35 + sub*35/100)
+		}); ok && int64(len(pngOut)) < bestSize {
 			bestData = pngOut
 			bestExt = ".png"
 			bestSize = int64(len(pngOut))
 		}
+		p(72)
+	} else {
+		p(55)
 	}
-	p(75)
 
 	// JPEG 在无损模式下转 WebP 无损通常会显著变大，跳过无效尝试。
 	if ext != ".jpg" && ext != ".jpeg" {

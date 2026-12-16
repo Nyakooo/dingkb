@@ -270,6 +270,7 @@ func compressTableMode(ctx context.Context, db *sql.DB, root string, src compres
 				if pathChanged {
 					cleanupStalePath(abs, newAbsPath)
 				}
+				slots[w].percent.Store(100)
 				slots[w].completed.Add(1)
 				done.Add(1)
 				report()
