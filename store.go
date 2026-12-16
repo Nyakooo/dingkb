@@ -552,7 +552,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 					}
 				}
 			}
-			if e == nil && x.kind == 102 && len(atts) == 0 {
+			if e == nil && (x.kind == 102 || x.kind == 2950) && len(atts) == 0 {
 				sub := `SELECT id FROM assets WHERE message_key=?`
 				if _, e = tx.Exec(`DELETE FROM thumbnails WHERE asset_id IN (`+sub+`)`, x.key); e == nil {
 					if _, e = tx.Exec(`DELETE FROM asset_remote WHERE asset_id IN (`+sub+`)`, x.key); e == nil {

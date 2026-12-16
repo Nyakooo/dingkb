@@ -279,6 +279,9 @@ func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies 
 }
 
 func loadItemImages(ctx context.Context, s *chatStore, x *item, imageTable bool) error {
+	if x.kind == 102 || x.kind == 2950 {
+		return nil
+	}
 	if imageTable {
 		ir, e := s.db.QueryContext(ctx, `SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, x.cid, x.mid)
 		if e != nil {
@@ -675,7 +678,7 @@ var embeddedRemote = regexp.MustCompile(`!?\[([^\]]*)\]\((https://[^\s)]+)\)`)
 
 func mapValue(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 func attachments(x item) []attachment {
-	if x.kind == 102 {
+	if x.kind == 102 || x.kind == 2950 {
 		return nil
 	}
 	var data map[string]any
