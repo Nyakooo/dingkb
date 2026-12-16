@@ -10,7 +10,10 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+
+	"github.com/deepteams/webp"
 )
 
 func createThumbnail(src, dest string) error {
@@ -67,10 +70,17 @@ func createThumbnail(src, dest string) error {
 	}
 	name := tmp.Name()
 	defer os.Remove(name)
-	encoder := png.Encoder{CompressionLevel: png.BestCompression}
-	if e = encoder.Encode(tmp, out); e != nil {
-		tmp.Close()
-		return e
+	if strings.EqualFold(filepath.Ext(dest), ".webp") {
+		if e = webp.Encode(tmp, out, &webp.Options{Lossless: false, Quality: 80, Method: 3}); e != nil {
+			tmp.Close()
+			return e
+		}
+	} else {
+		encoder := png.Encoder{CompressionLevel: png.BestCompression}
+		if e = encoder.Encode(tmp, out); e != nil {
+			tmp.Close()
+			return e
+		}
 	}
 	if e = tmp.Close(); e != nil {
 		return e
@@ -109,11 +119,11 @@ func generateThumbnails(ctx context.Context, db *sql.DB, root string, progress f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rel := filepath.ToSlash(filepath.Join("thumbnails", v.id+".png"))
+		rel := filepath.ToSlash(filepath.Join("thumbnails", v.id+".webp"))
 		if err := createThumbnail(filepath.Join(root, filepath.FromSlash(v.p)), filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 			return nil
 		}
-		if _, err := db.Exec(`INSERT OR REPLACE INTO thumbnails(asset_id,local_path) VALUES(?,?)`, v.id, rel); err != nil {
+		if _, err := db.Exec(`INSERT OR REPLACE INTO thumbnails(asset_id,local_path,opt_status) VALUES(?,?,'lossy-smart')`, v.id, rel); err != nil {
 			return err
 		}
 		return nil

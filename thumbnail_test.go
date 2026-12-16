@@ -60,16 +60,25 @@ func TestGenerateThumbnailsConcurrent(t *testing.T) {
 		t.Fatalf("缩略图数量 %d: %v", count, e)
 	}
 	for i := 0; i < total; i++ {
-		p := filepath.Join(root, "thumbnails", fmt.Sprintf("a%d.png", i))
+		p := filepath.Join(root, "thumbnails", fmt.Sprintf("a%d.webp", i))
 		f, err := os.Open(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg, _, err := image.DecodeConfig(f)
+		cfg, format, err := image.DecodeConfig(f)
 		f.Close()
-		if err != nil || cfg.Width != 100+i*20 || cfg.Height != 80+i*10 {
-			t.Fatalf("缩略图尺寸错误 %dx%d: %v", cfg.Width, cfg.Height, err)
+		if err != nil || format != "webp" || cfg.Width != 100+i*20 || cfg.Height != 80+i*10 {
+			t.Fatalf("缩略图格式或尺寸错误 format=%q %dx%d: %v", format, cfg.Width, cfg.Height, err)
 		}
+		var st string
+		if err = db.QueryRow(`SELECT opt_status FROM thumbnails WHERE asset_id=?`, fmt.Sprintf("a%d", i)).Scan(&st); err != nil || st != "lossy-smart" {
+			t.Fatalf("新生成 WebP 缩略图应标记 lossy-smart: st=%q err=%v", st, err)
+		}
+	}
+	// 新生成的 WebP 缩略图在智能压缩下应无需再次处理。
+	sum, err := compressAssetsWithMode(context.Background(), db, root, "thumbnails", compressModeSmart, nil)
+	if err != nil || sum.Total != 0 {
+		t.Fatalf("新生成缩略图不应再被智能压缩重复扫出: sum=%+v err=%v", sum, err)
 	}
 }
 

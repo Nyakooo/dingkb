@@ -946,7 +946,16 @@
     box.replaceChildren();
     if (!s.phases || !s.phases.length) {
       box.dataset.phaseCount = '0';
-      if (s.phase) box.append(el('div', 'phase current', s.phase));
+      if (s.phase) {
+        const done = s.phase === '同步完成' || s.phase === '压缩完成';
+        const failed = s.phase === '同步失败' || s.phase === '压缩失败' || s.phase === '已停止';
+        const row = el('div', 'phase ' + (done ? 'done' : failed ? 'failed' : 'current'));
+        row.append(
+          el('span', 'phase-icon', done ? '✓' : failed ? '✗' : '●'),
+          el('span', 'phase-name', s.phase)
+        );
+        box.append(row);
+      }
       return;
     }
     const active = !!(s.syncing || s.compressing);
