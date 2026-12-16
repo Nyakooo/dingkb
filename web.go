@@ -110,10 +110,29 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 	baseSelect := `SELECT c.id,c.name,c.kind,coalesce(l.timestamp,0) AS message_time,(SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),coalesce(l.sender,''),coalesce(l.body,''),coalesce(l.notice,0) FROM conversations c LEFT JOIN messages l ON l.key=(SELECT m.key FROM messages m WHERE m.conversation_id=c.id ORDER BY m.timestamp DESC,m.key DESC LIMIT 1)`
 	query := baseSelect + ` ORDER BY message_time DESC,c.id`
 	var args []any
+	var filterSet map[string]bool
 	if q != "" {
-		pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-		query = baseSelect + ` WHERE c.name LIKE ? ESCAPE '\' ORDER BY message_time DESC,c.id`
-		args = []any{pattern}
+		ids, err := matchedConversationIDs(db, q)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			return []webConversation{}, nil
+		}
+		if len(ids) <= 500 {
+			placeholders := make([]string, len(ids))
+			args = make([]any, len(ids))
+			for i, id := range ids {
+				placeholders[i] = "?"
+				args[i] = id
+			}
+			query = baseSelect + ` WHERE c.id IN (` + strings.Join(placeholders, ",") + `) ORDER BY message_time DESC,c.id`
+		} else {
+			filterSet = make(map[string]bool, len(ids))
+			for _, id := range ids {
+				filterSet[id] = true
+			}
+		}
 	}
 	rows, e := db.Query(query, args...)
 	if e != nil {
@@ -128,6 +147,9 @@ func sqlConversations(db *sql.DB, uid, q string) ([]webConversation, error) {
 		var notice int
 		if e = rows.Scan(&c.ID, &c.Name, &c.Kind, &ts, &c.Count, &sender, &body, &notice); e != nil {
 			return nil, e
+		}
+		if filterSet != nil && !filterSet[c.ID] {
+			continue
 		}
 		if ts > 0 {
 			c.Latest = time.UnixMilli(ts).Local().Format(time.RFC3339)
@@ -214,17 +236,27 @@ func sqlGlobalSearch(db *sql.DB, uid, q string, limit int) (globalSearchResult, 
 	out.Conversations = convs
 
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	likeSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR m.sender LIKE ? ESCAPE '\' GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+	senders, err := matchedSenderNames(db, q)
+	if err != nil {
+		return out, err
+	}
+	if len(senders) > 200 {
+		senders = senders[:200]
+	}
+	senderCond, senderArgs := buildSenderMatchClause("m.sender", pattern, senders)
+	likeSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body LIKE ? ESCAPE '\' OR ` + senderCond + ` GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+	likeArgs := append(append([]any{pattern}, senderArgs...), limit)
 	var rows *sql.Rows
 	if utf8.RuneCountInString(q) >= 3 {
 		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-		ftsSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.sender LIKE ? ESCAPE '\' OR m.rowid IN (SELECT f.rowid FROM messages_fts f WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
-		rows, err = db.Query(ftsSQL, pattern, ftsTerm, pattern, limit)
+		ftsSQL := `SELECT m.conversation_id,c.name,c.kind,COUNT(*),MAX(m.timestamp) FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE ` + senderCond + ` OR m.rowid IN (SELECT f.rowid FROM messages_fts f WHERE messages_fts MATCH ? AND m.body LIKE ? ESCAPE '\') GROUP BY m.conversation_id ORDER BY MAX(m.timestamp) DESC,c.id LIMIT ?`
+		ftsArgs := append(append([]any{}, senderArgs...), ftsTerm, pattern, limit)
+		rows, err = db.Query(ftsSQL, ftsArgs...)
 		if err != nil {
-			rows, err = db.Query(likeSQL, pattern, pattern, limit)
+			rows, err = db.Query(likeSQL, likeArgs...)
 		}
 	} else {
-		rows, err = db.Query(likeSQL, pattern, pattern, limit)
+		rows, err = db.Query(likeSQL, likeArgs...)
 	}
 	if err != nil {
 		return out, err
@@ -268,18 +300,27 @@ func sqlGlobalSearchConversationMessages(db *sql.DB, convID, q string, limit int
 		limit = 100
 	}
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
-	likeSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (body LIKE ? ESCAPE '\' OR sender LIKE ? ESCAPE '\') ORDER BY timestamp DESC,key DESC LIMIT ?`
+	senders, err := matchedSenderNames(db, q)
+	if err != nil {
+		return out, err
+	}
+	if len(senders) > 200 {
+		senders = senders[:200]
+	}
+	senderCond, senderArgs := buildSenderMatchClause("sender", pattern, senders)
+	likeSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (body LIKE ? ESCAPE '\' OR ` + senderCond + `) ORDER BY timestamp DESC,key DESC LIMIT ?`
+	likeArgs := append(append([]any{convID, pattern}, senderArgs...), limit)
 	var rows *sql.Rows
-	var err error
 	if utf8.RuneCountInString(q) >= 3 {
 		ftsTerm := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
-		ftsSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (sender LIKE ? ESCAPE '\' OR rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND body LIKE ? ESCAPE '\')) ORDER BY timestamp DESC,key DESC LIMIT ?`
-		rows, err = db.Query(ftsSQL, convID, pattern, ftsTerm, pattern, limit)
+		ftsSQL := `SELECT key,sender,sender_id,timestamp,body FROM messages WHERE conversation_id=? AND (` + senderCond + ` OR rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND body LIKE ? ESCAPE '\')) ORDER BY timestamp DESC,key DESC LIMIT ?`
+		ftsArgs := append(append([]any{convID}, senderArgs...), ftsTerm, pattern, limit)
+		rows, err = db.Query(ftsSQL, ftsArgs...)
 		if err != nil {
-			rows, err = db.Query(likeSQL, convID, pattern, pattern, limit)
+			rows, err = db.Query(likeSQL, likeArgs...)
 		}
 	} else {
-		rows, err = db.Query(likeSQL, convID, pattern, pattern, limit)
+		rows, err = db.Query(likeSQL, likeArgs...)
 	}
 	if err != nil {
 		return out, err
