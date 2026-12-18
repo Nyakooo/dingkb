@@ -137,3 +137,79 @@ func TestSyncIncrementalSkipsOldHistory(t *testing.T) {
 		t.Fatalf("增量同步后总消息数应为 3，实际=%d err=%v", total, err)
 	}
 }
+
+func TestSyncPrimaryKeyChangeNoDuplicate(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	changeSource(t, s, `INSERT INTO tbmsg_000 VALUES (2,102,'chat',7,1,'{"text":"回复消息"}','','{"sourceMessageId":"101"}',1733014801000,0)`)
+	runSync(t, c, s, 2)
+
+	// 模拟钉钉漫游重拉/分表重建：同一条 mid=101 删除旧 primaryKey=1，以新 primaryKey=999 重新写入。
+	changeSource(t, s, `DELETE FROM tbmsg_000 WHERE primaryKey=1;
+		INSERT INTO tbmsg_000 VALUES (999,101,'chat',7,1,'{"text":"消息一"}','','',1733014800000,0)`)
+	runSync(t, c, s, 0)
+
+	db, err := openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var total int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id='chat'`).Scan(&total); err != nil || total != 2 {
+		t.Fatalf("total=%d want=2 err=%v", total, err)
+	}
+	var reply string
+	if err = db.QueryRow(`SELECT reply_to FROM messages WHERE key='chat:2'`).Scan(&reply); err != nil || reply != "chat:1" {
+		t.Fatalf("reply_to=%q want=chat:1 err=%v", reply, err)
+	}
+}
+
+func TestSyncDeduplicatesLegacyRows(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	changeSource(t, s, `DELETE FROM tbmsg_000;
+		INSERT INTO tbmsg_000 VALUES (20,101,'chat',7,1,'{"text":"消息一"}','','',1733014800000,0);
+		INSERT INTO tbmsg_000 VALUES (21,102,'chat',7,1,'{"text":"回复"}','','{"sourceMessageId":"101"}',1733014801000,0);
+		INSERT INTO tbmsg_000 VALUES (30,201,'chat',7,1,'{"text":"同毫秒"}','','',1733014802000,0);
+		INSERT INTO tbmsg_000 VALUES (31,202,'chat',7,1,'{"text":"同毫秒"}','','',1733014802000,0)`)
+
+	db, err := openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO conversations(id,name,kind,latest) VALUES('chat','项目组','群聊',1733014802000)`,
+		`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type) VALUES('chat:1','chat','张三','7',1733014800000,'消息一',1)`,
+		`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type) VALUES('chat:20','chat','张三','7',1733014800000,'消息一',1)`,
+		`INSERT INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reply_to) VALUES('chat:21','chat','张三','7',1733014801000,'回复',1,'chat:1')`,
+		`INSERT INTO message_source(message_key,raw_content,raw_attachments) VALUES('chat:1','{"text":"消息一"}','')`,
+		`INSERT INTO assets(id,message_key,name,local_path,kind) VALUES('old-asset','chat:1','a.png','','image')`,
+	} {
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	runSync(t, c, s, 2)
+	runSync(t, c, s, 0)
+
+	db, err = openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var total, oldExists int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id='chat'`).Scan(&total); err != nil || total != 4 {
+		t.Fatalf("total=%d want=4 err=%v", total, err)
+	}
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE key='chat:1'`).Scan(&oldExists); err != nil || oldExists != 0 {
+		t.Fatalf("old duplicate chat:1 still exists: %d err=%v", oldExists, err)
+	}
+	var reply string
+	if err = db.QueryRow(`SELECT reply_to FROM messages WHERE key='chat:21'`).Scan(&reply); err != nil || reply != "chat:20" {
+		t.Fatalf("reply_to=%q want=chat:20 err=%v", reply, err)
+	}
+}

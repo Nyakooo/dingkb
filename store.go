@@ -95,6 +95,14 @@ func openStore(root string) (*sql.DB, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = ensureColumn(db, "messages", "mid", `mid TEXT NOT NULL DEFAULT ''`); e != nil {
+		db.Close()
+		return nil, e
+	}
+	if _, e = db.Exec(`CREATE INDEX IF NOT EXISTS messages_cid_mid ON messages(conversation_id,mid)`); e != nil {
+		db.Close()
+		return nil, e
+	}
 	if e = ensureColumn(db, "assets", "opt_status", `opt_status TEXT NOT NULL DEFAULT ''`); e != nil {
 		db.Close()
 		return nil, e
@@ -342,22 +350,33 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 
 		return nil
 	}
-	// 增量同步水位线：已有历史消息时仅回扫最近 3 天窗口，覆盖新增、编辑、撤回、表情回应与卡片延迟加载，
-	// 避免每次同步重扫全部数万条历史消息。
+	// 增量同步水位线：已有历史消息且已完成 mid 回填与历史去重时，仅回扫最近 3 天窗口，
+	// 覆盖新增、编辑、撤回、表情回应与卡片延迟加载，避免每次同步重扫全部数万条历史消息。
 	const incrementalOverlapMs int64 = 3 * 24 * 3600 * 1000
 	var maxTS int64
 	_ = db.QueryRow(`SELECT coalesce(MAX(timestamp),0) FROM messages`).Scan(&maxTS)
+	var midDedupDone string
+	_ = db.QueryRow(`SELECT value FROM metadata WHERE key='mid_dedup_done'`).Scan(&midDedupDone)
 	var sinceTs int64
-	if maxTS > incrementalOverlapMs {
-		sinceTs = maxTS - incrementalOverlapMs
-	} else if maxTS > 0 {
-		sinceTs = 1
+	if midDedupDone == "1" {
+		if maxTS > incrementalOverlapMs {
+			sinceTs = maxTS - incrementalOverlapMs
+		} else if maxTS > 0 {
+			sinceTs = 1
+		}
 	}
 	seedNames := loadKnownSenderNames(db)
+	existingByMid, e := loadMessageKeysByMid(db)
+	if e != nil {
+		return 0, e
+	}
 
-	e = scanItems(ctx, s, c.UID, sinceTs, seedNames, progress, prepare, func(items []item) error {
+	e = scanItems(ctx, s, c.UID, sinceTs, seedNames, existingByMid, progress, prepare, func(items []item) error {
 		known, err := loadStoredMessageStates(db, items...)
 		if err != nil {
+			return err
+		}
+		if err = backfillMessageMIDs(ctx, db, items, known); err != nil {
 			return err
 		}
 		if cal != nil {
@@ -380,6 +399,14 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 	})
 	if e != nil {
 		return count, e
+	}
+	if e = deduplicateMessages(ctx, db); e != nil {
+		return count, e
+	}
+	if midDedupDone != "1" {
+		if _, e = db.ExecContext(ctx, `INSERT OR REPLACE INTO metadata(key,value) VALUES('mid_dedup_done','1')`); e != nil {
+			return count, e
+		}
 	}
 	if progress != nil {
 		progress("同步头像", 0, 0)
@@ -506,7 +533,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 				break
 			}
 			body := itemBody(x)
-			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice,reply_to,edited) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice, x.replyTo, x.edited)
+			res, err := tx.Exec(`INSERT OR IGNORE INTO messages(key,conversation_id,sender,sender_id,timestamp,body,content_type,reactions,notice,reply_to,edited,mid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, x.key, x.cid, x.sender, x.senderID, x.timestamp, body, x.kind, x.reactions, x.notice, x.replyTo, x.edited, x.midKey)
 			if err != nil {
 				e = err
 				break
@@ -514,7 +541,7 @@ func writeItems(ctx context.Context, db *sql.DB, c config, items []item, getCand
 			n, _ := res.RowsAffected()
 			batchCount += int(n)
 			if n == 0 {
-				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,content_type=?,reactions=?,notice=?,reply_to=?,edited=? WHERE key=?`, x.senderID, x.kind, x.reactions, x.notice, x.replyTo, x.edited, x.key); e != nil {
+				if _, e = tx.Exec(`UPDATE messages SET sender_id=CASE WHEN sender_id='' THEN ? ELSE sender_id END,mid=CASE WHEN mid='' THEN ? ELSE mid END,content_type=?,reactions=?,notice=?,reply_to=?,edited=? WHERE key=?`, x.senderID, x.midKey, x.kind, x.reactions, x.notice, x.replyTo, x.edited, x.key); e != nil {
 					break
 				}
 				// 正文变化时才更新，避免无谓的 FTS 重建。
@@ -632,6 +659,7 @@ type storedMessageState struct {
 	sender         string
 	cardID         string
 	replyTo        string
+	mid            string
 	dupImageAssets bool
 	upgradeImage   bool
 }
@@ -688,7 +716,7 @@ func loadStoredMessageStates(db *sql.DB, items ...item) (map[string]storedMessag
 		where = " WHERE m.key" + filter
 	}
 
-	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''),m.edited, CASE WHEN m.content_type IN (2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END FROM messages m`+where, args...)
+	rows, e := db.Query(`SELECT m.key, m.body, m.reactions, m.notice, m.sender, coalesce(m.reply_to,''),m.edited, coalesce(m.mid,''), CASE WHEN m.content_type IN (2900,2950) THEN coalesce((SELECT raw_content FROM message_source WHERE message_key=m.key),'') ELSE '' END FROM messages m`+where, args...)
 	if e != nil {
 		return nil, e
 	}
@@ -699,7 +727,7 @@ func loadStoredMessageStates(db *sql.DB, items ...item) (map[string]storedMessag
 		var st storedMessageState
 		var notice int
 		var raw string
-		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &st.replyTo, &st.edited, &raw); e != nil {
+		if e = rows.Scan(&k, &st.body, &st.reactions, &notice, &st.sender, &st.replyTo, &st.edited, &st.mid, &raw); e != nil {
 			return nil, e
 		}
 		st.cardID = cardInstanceID(raw)
@@ -974,4 +1002,179 @@ func recoverMissingAssets(ctx context.Context, db *sql.DB, root string, candidat
 		}
 		return nil
 	})
+}
+
+func loadMessageKeysByMid(db *sql.DB) (map[string]string, error) {
+	rows, err := db.Query(`SELECT conversation_id, mid, key FROM messages WHERE mid<>'' ORDER BY timestamp, key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var cid, mid, key string
+		if err = rows.Scan(&cid, &mid, &key); err != nil {
+			return nil, err
+		}
+		k := cid + "\x00" + mid
+		if _, exists := out[k]; !exists {
+			out[k] = key
+		}
+	}
+	return out, rows.Err()
+}
+
+func backfillMessageMIDs(ctx context.Context, db *sql.DB, items []item, known map[string]storedMessageState) error {
+	type pair struct{ key, mid string }
+	var updates []pair
+	for i := range items {
+		if items[i].midKey == "" {
+			continue
+		}
+		if st, ok := known[items[i].key]; ok && st.mid == "" {
+			updates = append(updates, pair{items[i].key, items[i].midKey})
+		}
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE messages SET mid=? WHERE key=? AND mid=''`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range updates {
+		if _, err = stmt.ExecContext(ctx, u.mid, u.key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func deduplicateMessages(ctx context.Context, db *sql.DB) error {
+	type dupPair struct{ oldKey, keepKey string }
+	var removals []dupPair
+	seen := map[string]bool{}
+
+	midRows, err := db.QueryContext(ctx, `
+		SELECT m.conversation_id, m.mid, m.key
+		FROM messages m
+		JOIN (
+			SELECT conversation_id, mid FROM messages WHERE mid<>'' GROUP BY conversation_id, mid HAVING COUNT(*)>1
+		) d ON m.conversation_id=d.conversation_id AND m.mid=d.mid
+		ORDER BY m.conversation_id, m.mid, m.timestamp DESC, m.key DESC`)
+	if err != nil {
+		return err
+	}
+	lastGroup := ""
+	keep := ""
+	for midRows.Next() {
+		var cid, mid, key string
+		if err = midRows.Scan(&cid, &mid, &key); err != nil {
+			midRows.Close()
+			return err
+		}
+		g := cid + "\x00" + mid
+		if g != lastGroup {
+			lastGroup = g
+			keep = key
+			continue
+		}
+		if key != keep && !seen[key] {
+			seen[key] = true
+			removals = append(removals, dupPair{oldKey: key, keepKey: keep})
+		}
+	}
+	if err = midRows.Err(); err != nil {
+		midRows.Close()
+		return err
+	}
+	midRows.Close()
+
+	legacyRows, err := db.QueryContext(ctx, `
+		SELECT o.key, o.content_type, o.body, coalesce(osrc.raw_content,''),
+		       c.key, c.body, coalesce(csrc.raw_content,'')
+		FROM messages o
+		JOIN messages c
+		  ON c.conversation_id=o.conversation_id
+		 AND c.sender_id=o.sender_id
+		 AND c.timestamp=o.timestamp
+		 AND c.content_type=o.content_type
+		 AND c.mid<>''
+		 AND c.key<>o.key
+		LEFT JOIN message_source osrc ON osrc.message_key=o.key
+		LEFT JOIN message_source csrc ON csrc.message_key=c.key
+		WHERE o.mid=''
+		ORDER BY o.key, c.key DESC`)
+	if err != nil {
+		return err
+	}
+	for legacyRows.Next() {
+		var oldKey, oldBody, oldRaw, keepKey, keepBody, keepRaw string
+		var ctype int
+		if err = legacyRows.Scan(&oldKey, &ctype, &oldBody, &oldRaw, &keepKey, &keepBody, &keepRaw); err != nil {
+			legacyRows.Close()
+			return err
+		}
+		if seen[oldKey] {
+			continue
+		}
+		same := oldBody == keepBody || (oldRaw != "" && oldRaw == keepRaw)
+		if !same && ctype == 2950 {
+			if cid := cardInstanceID(oldRaw); cid != "" && cid == cardInstanceID(keepRaw) {
+				same = true
+			}
+		}
+		if same {
+			seen[oldKey] = true
+			removals = append(removals, dupPair{oldKey: oldKey, keepKey: keepKey})
+		}
+	}
+	if err = legacyRows.Err(); err != nil {
+		legacyRows.Close()
+		return err
+	}
+	legacyRows.Close()
+
+	if len(removals) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range removals {
+		if err = deleteDuplicateMessage(ctx, tx, r.oldKey, r.keepKey); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func deleteDuplicateMessage(ctx context.Context, tx *sql.Tx, oldKey, keepKey string) error {
+	if oldKey == "" || keepKey == "" || oldKey == keepKey {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE messages SET reply_to=? WHERE reply_to=?`, keepKey, oldKey); err != nil {
+		return err
+	}
+	sub := `SELECT id FROM assets WHERE message_key=?`
+	for _, q := range []string{
+		`DELETE FROM thumbnails WHERE asset_id IN (` + sub + `)`,
+		`DELETE FROM asset_remote WHERE asset_id IN (` + sub + `)`,
+		`DELETE FROM assets WHERE message_key=?`,
+		`DELETE FROM message_source WHERE message_key=?`,
+		`DELETE FROM messages WHERE key=?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, oldKey); err != nil {
+			return err
+		}
+	}
+	return nil
 }

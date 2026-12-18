@@ -18,6 +18,7 @@ import (
 type item struct {
 	edited                                          bool
 	key, cid, title, sender, text, raw, attachments string
+	midKey                                          string
 	senderID                                        string
 	extension, reactions, atIDs, replyTo            string
 	kind, creatorType                               int
@@ -39,9 +40,29 @@ func readItemsProgress(s *chatStore, progress func(string, int, int)) ([]item, e
 // profileNameExpr 优先展示“姓名(昵称)”，只有一项时展示该项。
 const profileNameExpr = `CASE WHEN coalesce(u.realName,'')<>'' AND coalesce(u.nick,'')<>'' AND u.realName<>u.nick THEN u.realName||'('||u.nick||')' ELSE coalesce(nullif(u.realName,''),nullif(u.nick,''),'') END`
 
+func messageMID(v any) string {
+	if v == nil {
+		return ""
+	}
+	var s string
+	switch x := v.(type) {
+	case string:
+		s = x
+	case []byte:
+		s = string(x)
+	default:
+		s = fmt.Sprint(x)
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return ""
+	}
+	return s
+}
+
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	var out []item
-	err := scanItems(context.Background(), s, uid, 0, nil, progress, nil, func(batch []item) error {
+	err := scanItems(context.Background(), s, uid, 0, nil, nil, progress, nil, func(batch []item) error {
 		out = append(out, batch...)
 		return nil
 	})
@@ -117,7 +138,7 @@ func loadChatConversations(ctx context.Context, s *chatStore, uid string, profil
 }
 
 // consume 返回后复用批次缓冲区。sinceTs > 0 时仅增量扫描该时间之后的消息，并结合 seedNames 补全历史人名。
-func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, seedNames map[string]string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
+func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, seedNames map[string]string, existingByMid map[string]string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
 	source := messageSource(s)
 	profiles, err := loadChatProfiles(ctx, s)
 	if err != nil {
@@ -163,7 +184,7 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 		return err
 	}
 	if len(replies) > 0 {
-		if err := resolveReplyKeys(ctx, s, source, replies); err != nil {
+		if err := resolveReplyKeys(ctx, s, source, replies, existingByMid); err != nil {
 			return err
 		}
 	}
@@ -172,8 +193,8 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 			return err
 		}
 	}
-	var imageTable bool
-	if e := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_image_info')`).Scan(&imageTable); e != nil {
+	imageInfo, e := loadImageInfoMap(ctx, s)
+	if e != nil {
 		return e
 	}
 
@@ -201,7 +222,18 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 		if x.cid == "" || x.timestamp <= 0 {
 			return fmt.Errorf("消息缺少会话或时间，无法安全导出")
 		}
-		x.key = x.cid + ":" + fmt.Sprint(pk)
+		x.midKey = messageMID(x.mid)
+		if x.midKey != "" && existingByMid != nil {
+			mk := x.cid + "\x00" + x.midKey
+			if existing := existingByMid[mk]; existing != "" {
+				x.key = existing
+			} else {
+				x.key = x.cid + ":" + fmt.Sprint(pk)
+				existingByMid[mk] = x.key
+			}
+		} else {
+			x.key = x.cid + ":" + fmt.Sprint(pk)
+		}
 
 		if sender.Valid {
 			x.senderID = strconv.FormatInt(sender.Int64, 10)
@@ -250,9 +282,7 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 			x.text = resolveCaretUIDs(x.text, x.atIDs, names, profiles)
 		}
 		if x.kind == 2 || strings.Contains(x.text, "[图片]") {
-			if err := loadItemImages(ctx, s, &x, imageTable); err != nil {
-				return err
-			}
+			loadItemImages(&x, imageInfo)
 		}
 		batch = append(batch, x)
 		scanned++
@@ -276,11 +306,15 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 	return nil
 }
 
-func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies map[string]string) error {
-	// 仅按被引用的 mid 分批回查，避免每次增量同步都全表扫描所有历史消息。
+func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies map[string]string, existingByMid map[string]string) error {
+	// 优先直接命中本地已记录的稳定 key，剩余再按被引用的 mid 分批回查源库。
 	mids := make([]string, 0, len(replies))
 	seenMid := make(map[string]struct{}, len(replies))
 	for k := range replies {
+		if existing := existingByMid[k]; existing != "" {
+			replies[k] = existing
+			continue
+		}
 		if i := strings.IndexByte(k, 0); i >= 0 && i+1 < len(k) {
 			m := k[i+1:]
 			if _, ok := seenMid[m]; !ok {
@@ -317,7 +351,11 @@ func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies 
 			}
 			k := cid + "\x00" + mid
 			if _, ok := replies[k]; ok {
-				replies[k] = cid + ":" + pk
+				if existing := existingByMid[k]; existing != "" {
+					replies[k] = existing
+				} else {
+					replies[k] = cid + ":" + pk
+				}
 			}
 		}
 		err = ids.Err()
@@ -329,33 +367,50 @@ func resolveReplyKeys(ctx context.Context, s *chatStore, source string, replies 
 	return nil
 }
 
-func loadItemImages(ctx context.Context, s *chatStore, x *item, imageTable bool) error {
-	if x.kind == 102 || x.kind == 2950 {
-		return nil
+func loadImageInfoMap(ctx context.Context, s *chatStore) (map[string][]attachment, error) {
+	var imageTable bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_image_info')`).Scan(&imageTable); err != nil {
+		return nil, err
 	}
-	if imageTable {
-		ir, e := s.db.QueryContext(ctx, `SELECT local_path,url FROM im_image_info WHERE cid=? AND mid=?`, x.cid, x.mid)
-		if e != nil {
-			return e
+	if !imageTable {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT cid, mid, coalesce(local_path,''), coalesce(url,'') FROM im_image_info`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]attachment{}
+	for rows.Next() {
+		var cid, p, remote string
+		var mid any
+		if err = rows.Scan(&cid, &mid, &p, &remote); err != nil {
+			return nil, err
 		}
-		for ir.Next() {
-			var p, remote sql.NullString
-			if e = ir.Scan(&p, &remote); e != nil {
-				ir.Close()
-				return e
-			}
-			if p.String != "" || remote.String != "" {
-				name := filepath.Base(p.String)
-				if p.String == "" {
-					name = "图片"
-				}
-				x.images = append(x.images, attachment{name: name, path: p.String, remote: remote.String})
-			}
+		if p == "" && remote == "" {
+			continue
 		}
-		e = ir.Err()
-		ir.Close()
-		if e != nil {
-			return e
+		mk := messageMID(mid)
+		if mk == "" {
+			continue
+		}
+		name := filepath.Base(p)
+		if p == "" {
+			name = "图片"
+		}
+		k := cid + "\x00" + mk
+		out[k] = append(out[k], attachment{name: name, path: p, remote: remote})
+	}
+	return out, rows.Err()
+}
+
+func loadItemImages(x *item, imageInfo map[string][]attachment) {
+	if x.kind == 102 || x.kind == 2950 {
+		return
+	}
+	if imageInfo != nil && x.midKey != "" {
+		if imgs := imageInfo[x.cid+"\x00"+x.midKey]; len(imgs) > 0 {
+			x.images = append(x.images, imgs...)
 		}
 	}
 	if len(x.images) == 0 {
@@ -386,8 +441,6 @@ func loadItemImages(ctx context.Context, s *chatStore, x *item, imageTable bool)
 			}
 		}
 	}
-
-	return nil
 }
 
 type attachment struct {
@@ -406,7 +459,7 @@ func displayNameMap(items []item) map[string]string {
 }
 
 func collectDisplayNames(names map[string]string, x item) {
-	if x.atIDs != "" {
+	if x.atIDs != "" && x.atIDs != "{}" {
 		var m map[string]string
 		if json.Unmarshal([]byte(x.atIDs), &m) == nil {
 			for uid, name := range m {
@@ -422,14 +475,16 @@ func collectDisplayNames(names map[string]string, x item) {
 			harvestNames(v, names, 0)
 		}
 	}
-	if !strings.Contains(x.attachments, "sourceNick") {
+	if !strings.Contains(x.attachments, "sourceNick") || !strings.Contains(x.extension, "sourceSenderId") {
 		return
 	}
-	var ext map[string]any
+	var ext struct {
+		SourceSenderID any `json:"sourceSenderId"`
+	}
 	if json.Unmarshal([]byte(x.extension), &ext) != nil {
 		return
 	}
-	uid := stringField(ext["sourceSenderId"])
+	uid := stringField(ext.SourceSenderID)
 	if uid == "" {
 		return
 	}
@@ -650,32 +705,33 @@ func replySourceMid(extension string) string {
 	if !strings.Contains(extension, "sourceMessageId") {
 		return ""
 	}
-	var m map[string]any
+	var m struct {
+		SourceMessageID any `json:"sourceMessageId"`
+	}
 	if json.Unmarshal([]byte(extension), &m) != nil {
 		return ""
 	}
-	return stringField(m["sourceMessageId"])
+	return stringField(m.SourceMessageID)
 }
 
 // reactionJSON 从钉钉消息 extension 中提取表情回应摘要。
 func reactionJSON(extension string, profiles map[string]string) string {
-	if extension == "" {
+	if !strings.Contains(extension, "interaction") {
 		return ""
 	}
-	var outer map[string]any
-	if json.Unmarshal([]byte(extension), &outer) != nil {
+	var outer struct {
+		Interaction json.RawMessage `json:"interaction"`
+	}
+	if json.Unmarshal([]byte(extension), &outer) != nil || len(outer.Interaction) == 0 {
 		return ""
 	}
 	body := ""
-	switch v := outer["interaction"].(type) {
-	case string:
-		body = v
-	case map[string]any:
-		b, e := json.Marshal(v)
-		if e != nil {
+	if outer.Interaction[0] == '"' {
+		if json.Unmarshal(outer.Interaction, &body) != nil {
 			return ""
 		}
-		body = string(b)
+	} else if outer.Interaction[0] == '{' {
+		body = string(outer.Interaction)
 	}
 	if body == "" {
 		return ""

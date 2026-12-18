@@ -167,14 +167,23 @@ func cardLinkDetails(raw string, kind int) (string, string) {
 }
 
 func messageText(kind int, raw string, rowExtensions ...string) string {
+	if raw == "" {
+		return ""
+	}
+	if kind == 1 {
+		var d struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(raw), &d) != nil {
+			return raw
+		}
+		return d.Text
+	}
 	var data map[string]any
 	if json.Unmarshal([]byte(raw), &data) != nil {
 		return raw
 	}
 	get := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
-	if kind == 1 {
-		return get(data, "text")
-	}
 	ext := map[string]any{}
 	if a, ok := data["attachments"].([]any); ok && len(a) > 0 {
 		if x, ok := a[0].(map[string]any); ok {
@@ -349,6 +358,9 @@ func plainTemplateText(s string) string {
 
 // systemNotice 判断消息是否为钉钉的群系统通知（如知识库文档更新或动态推送提示）。
 func systemNotice(extension string) bool {
+	if !strings.Contains(extension, "BIType") && !strings.Contains(extension, "msgSrcBizId") {
+		return false
+	}
 	var m struct {
 		BIType      string `json:"BIType"`
 		MsgSrcBizID string `json:"msgSrcBizId"`
@@ -393,6 +405,9 @@ func selfOnlyNotice(text, senderID, uid string) bool {
 
 // noticeMarkdown 从通知的 attachments 卡片里取出带链接的 markdown。
 func noticeMarkdown(attachments string) string {
+	if !strings.Contains(attachments, "markdown") {
+		return ""
+	}
 	var arr []json.RawMessage
 	if json.Unmarshal([]byte(attachments), &arr) != nil {
 		return ""
