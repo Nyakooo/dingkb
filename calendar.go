@@ -14,11 +14,17 @@ import (
 
 // calendarEvent 是日历库里的一条日程，时间均为毫秒时间戳。
 type calendarEvent struct {
-	Subject  string
-	Start    int64
-	End      int64
-	Location string
-	AllDay   bool
+	Subject      string
+	Start        int64
+	End          int64
+	Location     string
+	AllDay       bool
+	OrganizerUID string
+	RoomCode     string
+	MeetingURL   string
+	Comment      string
+	Repeat       string
+	Alarm        string
 }
 
 // calendarLookup 把钉钉日历记录与日程关联起来，用于还原「日程」卡片消息的正文。
@@ -97,18 +103,34 @@ func loadCalendarFromDB(path string) (*calendarLookup, error) {
 		byCard: map[string]int64{},
 		events: map[int64][]calendarEvent{},
 	}
-	rows, e := db.Query(`SELECT calendar_id,create_at,coalesce(extension,'') FROM calendar`)
+	senderExpr := "0"
+	if tableHasColumn(db, "calendar", "sender_id") {
+		senderExpr = "coalesce(sender_id,0)"
+	}
+	ownerExpr := "0"
+	if tableHasColumn(db, "calendar", "owner_uid") {
+		ownerExpr = "coalesce(owner_uid,0)"
+	}
+	orgExpr := "''"
+	if tableHasColumn(db, "calendar", "organizers") {
+		orgExpr = "coalesce(organizers,'')"
+	}
+	organizerByCal := map[int64]string{}
+	rows, e := db.Query(fmt.Sprintf(`SELECT calendar_id,create_at,coalesce(extension,''),%s,%s,%s FROM calendar`, senderExpr, ownerExpr, orgExpr))
 	if e != nil {
 		return nil, e
 	}
 	for rows.Next() {
-		var id, created int64
-		var extension string
-		if e = rows.Scan(&id, &created, &extension); e != nil {
+		var id, created, senderID, ownerUID int64
+		var extension, organizers string
+		if e = rows.Scan(&id, &created, &extension, &senderID, &ownerUID, &organizers); e != nil {
 			rows.Close()
 			return nil, e
 		}
 		out.byTime = append(out.byTime, calendarPoint{created: created, calID: id})
+		if uid := calendarOrganizerUID(senderID, ownerUID, organizers); uid != "" {
+			organizerByCal[id] = uid
+		}
 		var ext map[string]any
 		if json.Unmarshal([]byte(extension), &ext) == nil {
 			if card, ok := ext["interactiveCardId"].(string); ok && card != "" {
@@ -122,16 +144,32 @@ func loadCalendarFromDB(path string) (*calendarLookup, error) {
 		return nil, e
 	}
 
-	events, e := db.Query(`SELECT calendar_id,subject,start_time,end_time,coalesce(location,''),coalesce(meetingRoom,''),coalesce(meetingRooms,''),coalesce(all_day_event,0) FROM calendar_event`)
+	commentExpr := "''"
+	if tableHasColumn(db, "calendar_event", "n_comment") {
+		commentExpr = "coalesce(n_comment,'')"
+	}
+	videoExpr := "''"
+	if tableHasColumn(db, "calendar_event", "videoConference") {
+		videoExpr = "coalesce(videoConference,'')"
+	}
+	rruleExpr := "''"
+	if tableHasColumn(db, "calendar_event", "rrule") {
+		rruleExpr = "coalesce(rrule,'')"
+	}
+	alarmExpr := "''"
+	if tableHasColumn(db, "calendar_event", "n_alarm_list") {
+		alarmExpr = "coalesce(n_alarm_list,'')"
+	}
+	events, e := db.Query(fmt.Sprintf(`SELECT calendar_id,subject,start_time,end_time,coalesce(location,''),coalesce(meetingRoom,''),coalesce(meetingRooms,''),coalesce(all_day_event,0),%s,%s,%s,%s FROM calendar_event`, commentExpr, videoExpr, rruleExpr, alarmExpr))
 	if e != nil {
 		return nil, e
 	}
 	for events.Next() {
 		var id int64
 		var ev calendarEvent
-		var room, rooms string
+		var room, rooms, comment, video, rrule, alarm string
 		var allDay int
-		if e = events.Scan(&id, &ev.Subject, &ev.Start, &ev.End, &ev.Location, &room, &rooms, &allDay); e != nil {
+		if e = events.Scan(&id, &ev.Subject, &ev.Start, &ev.End, &ev.Location, &room, &rooms, &allDay, &comment, &video, &rrule, &alarm); e != nil {
 			events.Close()
 			return nil, e
 		}
@@ -139,6 +177,11 @@ func loadCalendarFromDB(path string) (*calendarLookup, error) {
 		if ev.Location == "" {
 			ev.Location = meetingRoomName(room, rooms)
 		}
+		ev.OrganizerUID = organizerByCal[id]
+		ev.RoomCode, ev.MeetingURL = parseVideoConference(video)
+		ev.Comment = plainTemplateText(comment)
+		ev.Repeat = formatCalendarRepeat(rrule)
+		ev.Alarm = formatCalendarAlarm(alarm)
 		if strings.TrimSpace(ev.Subject) == "" {
 			continue
 		}
@@ -170,8 +213,113 @@ func meetingRoomName(room, rooms string) string {
 	return ""
 }
 
-// scheduleText 判断消息是否为日历卡片，并返回带标题与时间的可读正文。
-func (l *calendarLookup) scheduleText(raw string) (string, bool) {
+func calendarOrganizerUID(senderID, ownerUID int64, organizers string) string {
+	var list []string
+	if json.Unmarshal([]byte(organizers), &list) == nil {
+		for _, v := range list {
+			v = strings.TrimSpace(v)
+			if v != "" && v != "0" {
+				return v
+			}
+		}
+	}
+	if senderID > 0 {
+		return strconv.FormatInt(senderID, 10)
+	}
+	if ownerUID > 0 {
+		return strconv.FormatInt(ownerUID, 10)
+	}
+	return ""
+}
+
+func parseVideoConference(raw string) (string, string) {
+	if strings.TrimSpace(raw) == "" {
+		return "", ""
+	}
+	var v struct {
+		RoomCode string `json:"roomCode"`
+		URL      string `json:"url"`
+	}
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return "", ""
+	}
+	code := strings.TrimSpace(v.RoomCode)
+	link := strings.TrimSpace(v.URL)
+	if link != "" {
+		parsed, err := url.Parse(link)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+			link = ""
+		}
+	}
+	return code, link
+}
+
+func formatCalendarRepeat(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var r struct {
+		Freq     string   `json:"freq"`
+		Interval int      `json:"interval"`
+		Until    int64    `json:"until"`
+		ByDay    []string `json:"byDayListOfWeek"`
+	}
+	if json.Unmarshal([]byte(raw), &r) != nil {
+		return ""
+	}
+	units := map[string]string{"DAILY": "天", "WEEKLY": "周", "MONTHLY": "月", "YEARLY": "年"}
+	unit := units[strings.ToUpper(strings.TrimSpace(r.Freq))]
+	if unit == "" {
+		return ""
+	}
+	out := "每" + unit
+	if r.Interval > 1 {
+		out = fmt.Sprintf("每 %d %s", r.Interval, unit)
+	}
+	dayNames := map[string]string{"MO": "周一", "TU": "周二", "WE": "周三", "TH": "周四", "FR": "周五", "SA": "周六", "SU": "周日"}
+	var days []string
+	for _, d := range r.ByDay {
+		if label := dayNames[strings.ToUpper(strings.TrimSpace(d))]; label != "" {
+			days = append(days, label)
+		}
+	}
+	if len(days) > 0 {
+		out += "（" + strings.Join(days, "、") + "）"
+	}
+	if r.Until > 0 {
+		out += "，至 " + time.UnixMilli(r.Until).Local().Format("2006-01-02")
+	}
+	return out
+}
+
+func formatCalendarAlarm(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var list []struct {
+		Time int `json:"time"`
+	}
+	if json.Unmarshal([]byte(raw), &list) != nil || len(list) == 0 {
+		return ""
+	}
+	m := list[0].Time
+	if m < 0 {
+		return ""
+	}
+	if m == 0 {
+		return "日程开始时"
+	}
+	if m%1440 == 0 {
+		return fmt.Sprintf("提前 %d 天", m/1440)
+	}
+	if m%60 == 0 {
+		return fmt.Sprintf("提前 %d 小时", m/60)
+	}
+	return fmt.Sprintf("提前 %d 分钟", m)
+}
+
+// scheduleText 判断消息是否为日历卡片，并返回带关键信息的可读正文。
+func (l *calendarLookup) scheduleText(raw string, resolveName ...func(string) string) (string, bool) {
 	card, created, ok := calendarCardMeta(raw)
 	if !ok {
 		return "", false
@@ -187,7 +335,13 @@ func (l *calendarLookup) scheduleText(raw string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return ev.text(), true
+	organizer := ""
+	if ev.OrganizerUID != "" && len(resolveName) > 0 && resolveName[0] != nil {
+		if name := strings.TrimSpace(resolveName[0](ev.OrganizerUID)); name != "" && name != ev.OrganizerUID {
+			organizer = name
+		}
+	}
+	return ev.text(organizer), true
 }
 
 func (l *calendarLookup) nearestCalendar(created int64) (int64, bool) {
@@ -231,7 +385,7 @@ func (l *calendarLookup) pickEvent(id, created int64) (calendarEvent, bool) {
 	return list[chosen], true
 }
 
-func (ev calendarEvent) text() string {
+func (ev calendarEvent) text(organizer string) string {
 	start := time.UnixMilli(ev.Start).Local()
 	end := time.UnixMilli(ev.End).Local()
 	_, offset := start.Zone()
@@ -252,6 +406,25 @@ func (ev calendarEvent) text() string {
 	text := "日程：" + ev.Subject + "\n时间：" + when + " (" + gmt + ")"
 	if ev.Location != "" {
 		text += "\n地点：" + ev.Location
+	}
+	if organizer != "" {
+		text += "\n组织人：" + organizer
+	}
+	if ev.RoomCode != "" && ev.MeetingURL != "" {
+		text += "\n视频会议：" + ev.RoomCode + " [加入会议](" + strings.ReplaceAll(ev.MeetingURL, ")", "%29") + ")"
+	} else if ev.RoomCode != "" {
+		text += "\n视频会议：" + ev.RoomCode
+	} else if ev.MeetingURL != "" {
+		text += "\n视频会议：[加入会议](" + strings.ReplaceAll(ev.MeetingURL, ")", "%29") + ")"
+	}
+	if ev.Repeat != "" {
+		text += "\n重复：" + ev.Repeat
+	}
+	if ev.Alarm != "" {
+		text += "\n提醒：" + ev.Alarm
+	}
+	if ev.Comment != "" {
+		text += "\n备注：" + ev.Comment
 	}
 	return text
 }

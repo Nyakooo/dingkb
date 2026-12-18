@@ -311,6 +311,56 @@ function calendarCardParts(message) {
   const detail = message.body.slice(separator + 2).trim();
   return title && detail ? {title, detail} : null;
 }
+function scheduleCardNode(message) {
+  const lines = String(message.body || '').split('\n');
+  if (lines.length < 2 || !lines[0].startsWith('日程：') || !lines[1].startsWith('时间：')) return null;
+  const title = lines[0].slice(3).trim();
+  if (!title) return null;
+  const rows = [];
+  let note = '';
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].startsWith('备注：')) {
+      note = [lines[i].slice(3), ...lines.slice(i + 1)].join('\n').trim();
+      break;
+    }
+    const m = /^(时间|地点|组织人|视频会议|重复|提醒)：(.*)$/.exec(lines[i]);
+    if (m && m[2].trim()) rows.push([m[1], m[2].trim()]);
+  }
+  if (!rows.length) return null;
+  const card = el('div', 'schedule-card');
+  const header = el('div', 'schedule-header', '日程');
+  const body = el('div', 'schedule-body');
+  body.append(el('strong', 'schedule-title', title));
+  const dl = el('dl', 'schedule-meta');
+  for (const [label, value] of rows) {
+    dl.append(el('dt', '', label));
+    const dd = el('dd');
+    if (label === '视频会议') {
+      const linkMatch = /^(.*?)\s*\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(value);
+      if (linkMatch) {
+        if (linkMatch[1].trim()) dd.append(document.createTextNode(linkMatch[1].trim() + ' '));
+        const a = el('a', '', linkMatch[2]);
+        a.href = linkMatch[3];
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        dd.append(a);
+      } else {
+        dd.textContent = value;
+      }
+    } else {
+      dd.textContent = value;
+    }
+    dl.append(dd);
+  }
+  body.append(dl);
+  if (note) {
+    const noteEl = el('div', 'schedule-note');
+    noteEl.append(el('span', 'schedule-note-label', '备注'), document.createTextNode(note));
+    body.append(noteEl);
+  }
+  card.append(header, body);
+  return card;
+}
 function attendanceResultNode(message) {
   if (message.content_type !== 2950 || message.sender !== '考勤打卡') return null;
   const parts = message.body.split('\n\n');
@@ -531,11 +581,14 @@ async function openForwardedRecord(message) {
 }
 function replaceInlineImagePlaceholders(root,assets,used){const images=assets.filter(a=>a.image&&!used.has(a.id));if(!images.length)return;const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode(n){const p=n.parentElement;if(!p||p.closest('blockquote,pre,code'))return NodeFilter.FILTER_REJECT;return n.nodeValue.includes('[图片]')?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT}});const nodes=[];while(walker.nextNode())nodes.push(walker.currentNode);let idx=0;for(const n of nodes){if(idx>=images.length)break;const text=n.nodeValue,parts=[];let pos=0;while(idx<images.length){const hit=text.indexOf('[图片]',pos);if(hit<0)break;if(hit>pos)parts.push(document.createTextNode(text.slice(pos,hit)));const a=images[idx++];used.add(a.id);parts.push(assetNode(a));pos=hit+4}if(!parts.length)continue;const startsWithImg=parts[0].nodeType===1,endsWithImg=pos===text.length;if(!endsWithImg)parts.push(document.createTextNode(text.slice(pos)));if(startsWithImg&&n.previousSibling&&n.previousSibling.tagName==='BR')n.previousSibling.remove();if(endsWithImg&&n.nextSibling&&n.nextSibling.tagName==='BR')n.nextSibling.remove();n.replaceWith(...parts)}}
 function noticeNode(m){const hint=/仅你可见/.test(m.body);const row=el('div','notice'+(hint?' notice-hint':'')),body=el('div','notice-body');row.dataset.key=m.key;renderMarkdown(body,m.body,(name,image,node)=>{const a=m.assets.find(x=>x.name===name);if(a){node.append(assetNode(a))}else{node.textContent=name}});row.append(body);return row}
-function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',selectedKind==='单聊'?undefined:m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}const meeting=meetingCardNode(m);const shareLink=shareLinkNode(m);if(shareLink){row.classList.add('share-link-message');bubble.classList.add('share-link-bubble')}const attendance=attendanceResultNode(m);if(attendance||(m.content_type===2950&&m.sender==='考勤打卡'&&m.body.startsWith('打卡提醒\n\n')))row.classList.add('attendance-message');const call=m.content_type===1101 && /^\[(视频通话|语音通话)\] (.+)$/.exec(m.body);const permissionCard=documentPermissionNode(m);
+function messageNode(m){if(m.notice)return noticeNode(m);const identity=m.sender,isSelf=!!selfUID&&m.sender_id===selfUID,row=el('article','message sender-color-'+senderColor(identity)+(isSelf?' self':'')),avatar=avatarNode(m),main=el('div','message-content'),meta=el('div','message-meta',selectedKind==='单聊'?undefined:m.sender),tm=el('time','',hmTime(m.timestamp)),bubble=el('div','bubble'),used=new Set();tm.title=fullTime(m.timestamp);meta.append(tm);const calendar=calendarCardParts(m);const scheduleCard=calendar?null:scheduleCardNode(m);let body=bubble;if(calendar){body=el('div','calendar-card-detail');bubble.append(el('strong','calendar-card-title',calendar.title),body)}const meeting=meetingCardNode(m);const shareLink=shareLinkNode(m);if(shareLink){row.classList.add('share-link-message');bubble.classList.add('share-link-bubble')}const attendance=attendanceResultNode(m);if(attendance||(m.content_type===2950&&m.sender==='考勤打卡'&&m.body.startsWith('打卡提醒\n\n')))row.classList.add('attendance-message');const call=m.content_type===1101 && /^\[(视频通话|语音通话)\] (.+)$/.exec(m.body);const permissionCard=documentPermissionNode(m);
 if(permissionCard){
   row.classList.add('permission-message');
   bubble.classList.add('permission-bubble');
   bubble.append(permissionCard);
+}else if(scheduleCard){
+  bubble.classList.add('schedule-bubble');
+  bubble.append(scheduleCard);
 }else if(call){
   bubble.classList.add('call-bubble');
   const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');

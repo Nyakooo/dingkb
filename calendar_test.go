@@ -49,6 +49,59 @@ func TestCalendarScheduleText(t *testing.T) {
 	}
 }
 
+func TestCalendarRichFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calendar.db")
+	db, e := sql.Open("sqlite", "file:"+path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, q := range []string{
+		`CREATE TABLE calendar(calendar_id INTEGER, create_at INTEGER, extension TEXT, sender_id INTEGER, owner_uid INTEGER, organizers TEXT)`,
+		`CREATE TABLE calendar_event(calendar_id INTEGER, subject TEXT, start_time INTEGER, end_time INTEGER, location TEXT, meetingRoom TEXT, meetingRooms TEXT, all_day_event INTEGER, n_comment TEXT, videoConference TEXT, rrule TEXT, n_alarm_list TEXT)`,
+		`INSERT INTO calendar VALUES(101, 1000, '{"interactiveCardId":"card-rich"}', 10001, 10002, '["10001"]')`,
+		`INSERT INTO calendar_event VALUES(101, '方案评审', 1733014800000, 1733018400000, '', '三楼会议室', '[]', 0, '讨论第一阶段议程<br>确认排期', '{"roomCode":"123 456 789","url":"https://example.com/meet/demo"}', '{"freq":"WEEKLY","interval":2,"byDayListOfWeek":["WE","FR"]}', '[{"time":15,"type":1}]')`,
+	} {
+		if _, e = db.Exec(q); e != nil {
+			t.Fatal(e)
+		}
+	}
+	db.Close()
+
+	lookup, e := loadCalendarFromDB(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw := `{"attachments":[{"extension":"{\"widgetName\":\"calendar1024\",\"cardInstanceId\":\"card-rich\",\"messageCreateTime\":\"1000\"}"}]}`
+	resolve := func(uid string) string {
+		if uid == "10001" {
+			return "张三"
+		}
+		return ""
+	}
+	text, ok := lookup.scheduleText(raw, resolve)
+	if !ok {
+		t.Fatal("应命中日程卡片")
+	}
+	for _, want := range []string{
+		"日程：方案评审",
+		"地点：三楼会议室",
+		"组织人：张三",
+		"视频会议：123 456 789 [加入会议](https://example.com/meet/demo)",
+		"重复：每 2 周（周三、周五）",
+		"提醒：提前 15 分钟",
+		"备注：讨论第一阶段议程\n确认排期",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("缺少期望字段 %q，实际正文:\n%s", want, text)
+		}
+	}
+	// 无姓名解析器时不输出裸 UID。
+	plain, ok := lookup.scheduleText(raw)
+	if !ok || strings.Contains(plain, "组织人：") {
+		t.Fatalf("未解析出人名时不应输出组织人行: %q", plain)
+	}
+}
+
 func TestLoadCalendarEventsIncludesWAL(t *testing.T) {
 	// 构造一个 WAL 模式的虚拟日历库，使新增日程只存在于 -wal 中。
 	work := t.TempDir()

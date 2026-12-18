@@ -432,6 +432,19 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 		}
 	}
 	seedNames := loadKnownSenderNames(db)
+	var calProfiles map[string]string
+	if cal != nil {
+		calProfiles, _ = loadChatProfiles(ctx, s)
+	}
+	resolveCalendarName := func(uid string) string {
+		if name := seedNames[uid]; name != "" {
+			return cleanDisplayName(name)
+		}
+		if name := calProfiles[uid]; name != "" {
+			return cleanDisplayName(name)
+		}
+		return ""
+	}
 	existingByMid, e := loadMessageKeysByMid(db)
 	if e != nil {
 		return 0, e
@@ -447,7 +460,7 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 		}
 		if cal != nil {
 			for i := range items {
-				if text, ok := cal.scheduleText(items[i].raw); ok {
+				if text, ok := cal.scheduleText(items[i].raw, resolveCalendarName); ok {
 					items[i].text = text
 				}
 			}
