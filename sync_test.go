@@ -138,6 +138,50 @@ func TestSyncIncrementalSkipsOldHistory(t *testing.T) {
 	}
 }
 
+func TestSyncBackfillsOlderHistory(t *testing.T) {
+	s := fixture(t)
+	c := config{Root: t.TempDir(), DataDir: t.TempDir()}
+	// 初始状态：旧群仅有 1 条 30 天前的消息，活跃群有 1 条当前消息。
+	changeSource(t, s, `INSERT INTO tbconversation VALUES ('old_chat','旧项目群',2,5,1733014800000,0,1);
+		UPDATE tbmsg_000 SET createdAt=1735606800000 WHERE primaryKey=1;
+		INSERT INTO tbmsg_000 VALUES (2,202,'old_chat',7,1,'{"text":"旧群最后一条"}','','',1733014800000,0)`)
+	runSync(t, c, s, 2)
+
+	// 模拟在钉钉里上拉旧群加载出更早的历史消息，以及一个全新的历史会话。
+	changeSource(t, s, `INSERT INTO tbconversation VALUES ('older_only','更早会话',2,3,1733014700000,0,1);
+		INSERT INTO tbmsg_000 VALUES (3,200,'old_chat',7,1,'{"text":"更早历史一"}','','',1733014700000,0);
+		INSERT INTO tbmsg_000 VALUES (4,201,'old_chat',7,1,'{"text":"更早历史二"}','','{"sourceMessageId":"200"}',1733014750000,0);
+		INSERT INTO tbmsg_000 VALUES (5,300,'older_only',7,1,'{"text":"新发现历史会话"}','','',1733014600000,0)`)
+	runSync(t, c, s, 3)
+
+	// 再次同步无变化时不应重复写入。
+	runSync(t, c, s, 0)
+
+	// 模拟旧群中 1 条历史消息被撤回的同时又上拉出 1 条更早消息（条数不变，但最早时间前移）。
+	changeSource(t, s, `UPDATE tbmsg_000 SET recallStatus=1 WHERE primaryKey=2;
+		INSERT INTO tbmsg_000 VALUES (6,199,'old_chat',7,1,'{"text":"最早历史"}','','',1733014650000,0)`)
+	runSync(t, c, s, 1)
+	runSync(t, c, s, 0)
+
+	db, err := openStore(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var oldCount, newerCount int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id='old_chat'`).Scan(&oldCount); err != nil || oldCount != 4 {
+		t.Fatalf("old_chat count=%d want=4 err=%v", oldCount, err)
+	}
+	if err = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id='older_only'`).Scan(&newerCount); err != nil || newerCount != 1 {
+		t.Fatalf("older_only count=%d want=1 err=%v", newerCount, err)
+	}
+	var reply string
+	if err = db.QueryRow(`SELECT reply_to FROM messages WHERE key='old_chat:4'`).Scan(&reply); err != nil || reply != "old_chat:3" {
+		t.Fatalf("reply_to=%q want=old_chat:3 err=%v", reply, err)
+	}
+}
+
 func TestSyncPrimaryKeyChangeNoDuplicate(t *testing.T) {
 	s := fixture(t)
 	c := config{Root: t.TempDir(), DataDir: t.TempDir()}

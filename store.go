@@ -300,6 +300,61 @@ func loadKnownSenderNames(db *sql.DB) map[string]string {
 	return out
 }
 
+func findBackfillConversations(ctx context.Context, db *sql.DB, s *chatStore, sinceTs int64) ([]string, error) {
+	if sinceTs <= 0 {
+		return nil, nil
+	}
+	type convRange struct {
+		count int
+		minTS int64
+	}
+	local := map[string]convRange{}
+	rows, err := db.QueryContext(ctx, `SELECT conversation_id, COUNT(*), coalesce(MIN(timestamp),0) FROM messages WHERE timestamp<? GROUP BY conversation_id`, sinceTs)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var cid string
+		var r convRange
+		if err = rows.Scan(&cid, &r.count, &r.minTS); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		local[cid] = r
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	parts := make([]string, 0, len(s.tables))
+	args := make([]any, 0, len(s.tables))
+	for _, t := range s.tables {
+		parts = append(parts, fmt.Sprintf(`SELECT cid, createdAt FROM "%s" WHERE coalesce(recallStatus,0)=0 AND coalesce(createdAt,0)>0 AND coalesce(createdAt,0)<? AND coalesce(cid,'')<>''`, t))
+		args = append(args, sinceTs)
+	}
+	srcRows, err := s.db.QueryContext(ctx, `SELECT cid, COUNT(*), MIN(createdAt) FROM (`+strings.Join(parts, " UNION ALL ")+`) GROUP BY cid`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer srcRows.Close()
+	var cids []string
+	for srcRows.Next() {
+		var cid string
+		var srcCount int
+		var srcMinTS int64
+		if err = srcRows.Scan(&cid, &srcCount, &srcMinTS); err != nil {
+			return nil, err
+		}
+		loc, ok := local[cid]
+		if !ok || srcCount > loc.count || (srcMinTS > 0 && (loc.minTS == 0 || srcMinTS < loc.minTS)) {
+			cids = append(cids, cid)
+		}
+	}
+	return cids, srcRows.Err()
+}
+
 func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(string, int, int)) (int, error) {
 	db, e := openStore(c.Root)
 	if e != nil {
@@ -365,13 +420,24 @@ func syncSQLite(ctx context.Context, c config, s *chatStore, progress func(strin
 			sinceTs = 1
 		}
 	}
+	var backfillCIDs []string
+	if sinceTs > 0 {
+		backfillCIDs, e = findBackfillConversations(ctx, db, s, sinceTs)
+		if e != nil {
+			return 0, e
+		}
+		if len(backfillCIDs) > 200 {
+			sinceTs = 0
+			backfillCIDs = nil
+		}
+	}
 	seedNames := loadKnownSenderNames(db)
 	existingByMid, e := loadMessageKeysByMid(db)
 	if e != nil {
 		return 0, e
 	}
 
-	e = scanItems(ctx, s, c.UID, sinceTs, seedNames, existingByMid, progress, prepare, func(items []item) error {
+	e = scanItems(ctx, s, c.UID, sinceTs, backfillCIDs, seedNames, existingByMid, progress, prepare, func(items []item) error {
 		known, err := loadStoredMessageStates(db, items...)
 		if err != nil {
 			return err

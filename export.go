@@ -62,7 +62,7 @@ func messageMID(v any) string {
 
 func readItemsForUser(s *chatStore, uid string, progress func(string, int, int)) ([]item, error) {
 	var out []item
-	err := scanItems(context.Background(), s, uid, 0, nil, nil, progress, nil, func(batch []item) error {
+	err := scanItems(context.Background(), s, uid, 0, nil, nil, nil, progress, nil, func(batch []item) error {
 		out = append(out, batch...)
 		return nil
 	})
@@ -137,8 +137,26 @@ func loadChatConversations(ctx context.Context, s *chatStore, uid string, profil
 	return out, rows.Err()
 }
 
-// consume 返回后复用批次缓冲区。sinceTs > 0 时仅增量扫描该时间之后的消息，并结合 seedNames 补全历史人名。
-func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, seedNames map[string]string, existingByMid map[string]string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
+func scanWindowClause(colPrefix string, sinceTs int64, backfillCIDs []string) (string, []any) {
+	if sinceTs <= 0 {
+		return "", nil
+	}
+	args := make([]any, 0, 1+len(backfillCIDs))
+	args = append(args, sinceTs)
+	if len(backfillCIDs) == 0 {
+		return fmt.Sprintf(`coalesce(%screatedAt,0)>=?`, colPrefix), args
+	}
+	placeholders := strings.Repeat("?,", len(backfillCIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	for _, cid := range backfillCIDs {
+		args = append(args, cid)
+	}
+	return fmt.Sprintf(`(coalesce(%screatedAt,0)>=? OR %scid IN (%s))`, colPrefix, colPrefix, placeholders), args
+}
+
+// consume 返回后复用批次缓冲区。sinceTs > 0 时仅增量扫描该时间之后的消息，
+// 对 backfillCIDs 中的会话放开时间窗口以回补新拉取的历史消息，并结合 seedNames 补全历史人名。
+func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, backfillCIDs []string, seedNames map[string]string, existingByMid map[string]string, progress func(string, int, int), prepare func(map[string]chatConversation, []item) error, consume func([]item) error) error {
 	source := messageSource(s)
 	profiles, err := loadChatProfiles(ctx, s)
 	if err != nil {
@@ -157,9 +175,9 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 	replies := map[string]string{}
 	metaSQL := `SELECT cid,coalesce(contentType,0),coalesce(content,''),coalesce(attachments,''),coalesce(extension,''),coalesce(atIds,'') FROM ` + source + ` WHERE (contentType=2950 OR atIds<>'' OR instr(content,'atOpenIds') OR instr(attachments,'sourceNick') OR instr(extension,'sourceMessageId'))`
 	var metaArgs []any
-	if sinceTs > 0 {
-		metaSQL += ` AND coalesce(createdAt,0)>=?`
-		metaArgs = append(metaArgs, sinceTs)
+	if clause, args := scanWindowClause("", sinceTs, backfillCIDs); clause != "" {
+		metaSQL += ` AND ` + clause
+		metaArgs = append(metaArgs, args...)
 	}
 	metaSQL += ` ORDER BY createdAt,primaryKey`
 	meta, err := s.db.QueryContext(ctx, metaSQL, metaArgs...)
@@ -200,9 +218,9 @@ func scanItems(ctx context.Context, s *chatStore, uid string, sinceTs int64, see
 
 	msgSQL := `SELECT m.primaryKey,m.mid,m.cid,m.senderId,coalesce(m.contentType,0),coalesce(m.creatorType,0),coalesce(m.content,''),coalesce(m.attachments,''),coalesce(m.extension,''),coalesce(m.atIds,''),coalesce(m.createdAt,0) FROM ` + source + ` m`
 	var msgArgs []any
-	if sinceTs > 0 {
-		msgSQL += ` WHERE coalesce(m.createdAt,0)>=?`
-		msgArgs = append(msgArgs, sinceTs)
+	if clause, args := scanWindowClause("m.", sinceTs, backfillCIDs); clause != "" {
+		msgSQL += ` WHERE ` + clause
+		msgArgs = append(msgArgs, args...)
 	}
 	msgSQL += ` ORDER BY m.createdAt,m.primaryKey`
 	rows, e := s.db.QueryContext(ctx, msgSQL, msgArgs...)
