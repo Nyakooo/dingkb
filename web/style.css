@@ -263,7 +263,7 @@ input[type="search"]::-webkit-search-cancel-button, input[type="search"]::-webki
 .chat-search-nav kbd { font-size: 9px; border: 1px solid var(--border-control); background: var(--bg-kbd); border-radius: 3px; padding: 0 3px; color: var(--text-muted); }
 
 /* Chat Content & Messages */
-.content { flex: 1; overflow: auto; padding: 26px max(28px, calc((100% - 760px) / 2)) 36px; scroll-behavior: smooth; background: var(--bg-canvas-glow); scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+.content { flex: 1; overflow: auto; padding: 26px max(28px, calc((100% - 760px) / 2)) 36px; background: var(--bg-canvas-glow); scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 :root[data-chat-layout="split"] .content { padding: 26px 36px 36px; }
 :root[data-chat-layout="split"] .message-content { max-width: min(70%, 680px); }
 .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; min-height: 280px; }
